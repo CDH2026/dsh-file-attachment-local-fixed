@@ -53,35 +53,21 @@
 		 * 请求宿主删除一个不再被引用的附件副本（真删除，释放空间）。
 		 *
 		 * 调用前必须已确认：草稿不再引用该路径、且没有其它附件条目指向它
-		 * （见 releaseEntry 的调用顺序）。失败只记日志，不影响移除操作本身。
-		 *
-		 * 每次调用都把 `reason`（谁触发的）、`entryKind`（file/image/text）和
-		 * 调用栈一并送给宿主，由宿主写进 ~/.dsh/file-attachment-audit.log。
-		 * 这是排查"附件莫名消失"的唯一可靠手段：日志按时间对齐现象即可定位代码路径。
+		 * （见 releaseEntry 的调用顺序）。失败只记 console，不影响移除操作本身。
 		 *
 		 * @param {string} p 附件绝对路径
-		 * @param {string} reason 触发原因（定位用）
-		 * @param {string} entryKind 条目类型
+		 * @param {string} reason 触发原因（只用于 console 排查，不上报）
 		 */
-		function requestRelease(p, reason, entryKind) {
+		function requestRelease(p, reason) {
 			if (!isManagedCopy(p)) return
 			// 仍有其它条目指向同一路径 → 不能删（宿主侧计数兜底，这里先短路省一次请求）
 			let refs = 0
 			for (const e of attached.values()) if (e.path === p) refs += 1
 			if (refs > 0) return
-			let stack = ''
-			try { stack = String(new Error('release-trace').stack || '').slice(0, 2000) } catch (err) { /* 忽略 */ }
 			void fetch('/dsh-file-attachment/release', {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
-				body: JSON.stringify({
-					path: p,
-					sessionId: bridge.sessionId,
-					refs: 0,
-					reason: typeof reason === 'string' ? reason : '',
-					entryKind: typeof entryKind === 'string' ? entryKind : '',
-					stack,
-				}),
+				body: JSON.stringify({ path: p, sessionId: bridge.sessionId, refs: 0 }),
 			}).then((r) => r.json()).then((env) => {
 				if (typeof console !== 'undefined' && console.log) {
 					console.log('[dsh-file-attachment] release', reason, p, env && env.ok ? env.value : env)
@@ -97,14 +83,13 @@
 		 * 再请求回收——否则 requestRelease 遍历 attached 时永远能看见自己。
 		 *
 		 * @param {object} e 附件条目
-		 * @param {string} [reason] 触发原因（写进审计日志）
+		 * @param {string} [reason] 触发原因（只用于 console 排查）
 		 */
 		function releaseEntry(e, reason) {
 			if (e === null || e === void 0) return
 			try { removeDraftRefs(e.path) } catch (err) { /* 忽略：引用清理失败不阻塞移除 */ }
-			const entryKind = e.isImage ? 'image' : 'file'
 			detachFile(e.id)
-			try { requestRelease(e.path, reason || 'releaseEntry', entryKind) } catch (err) { /* 忽略：回收失败不阻塞移除 */ }
+			try { requestRelease(e.path, reason || 'releaseEntry') } catch (err) { /* 忽略：回收失败不阻塞移除 */ }
 		}
 
 
@@ -171,7 +156,7 @@
 			// （发送路径由 clearAttachedFor 处理，它只摘卡片不删文件）。
 			if (occ.length === 0) return
 			for (const e of doomed) {
-				try { requestRelease(e.path, 'pruneAttached:chip-removed', e.isImage ? 'image' : 'file') } catch (err) { /* 忽略：回收失败不影响清理 */ }
+				try { requestRelease(e.path, 'pruneAttached:chip-removed') } catch (err) { /* 忽略：回收失败不影响清理 */ }
 			}
 		}
 
@@ -201,6 +186,10 @@
 		 * 换成一整段文本。用于文本卡片的「填入到输入框」——替换完成后草稿里
 		 * 只有可编辑正文，不再有指向已删文件的 @路径。
 		 *
+		 * **换行规则**：正文前后各补一个空行，让它独立成段。
+		 * 若紧贴着上文替换，用户消息会变成「半句话 + 突然一大段」，前后逻辑断裂，
+		 * 人读着费劲，模型也容易误判这属于哪个意图。空一行是明确的分段信号。
+		 *
 		 * 只换第一个匹配（一张卡片对应一个 chip）。
 		 *
 		 * @param {string} path 附件绝对路径
@@ -229,12 +218,15 @@
 			if (target === null) return false
 			const start = faDetectIndexOf(snap, target.offset)
 			// chip 在 detect 文本里只占 1 个字符（U+FFFC）。
-			// 后面若跟着插入时补的分隔空格，一并吃掉：正文自带换行，不需要额外空格。
+			// 后面若跟着插入时补的分隔空格，一并吃掉：正文自带空行，不需要额外空格。
 			let end = start + 1
 			const tail = target.offset + target.length
 			if (snap.draft.charCodeAt(tail) === 32) end += 1
+			// 前后补空行：把正文隔离成一个独立段落。
+			// 前面不加空行 → 与上文黏连；后面不补 → 后续输入紧接正文尾部。
+			const payload = '\n\n' + text + '\n\n'
 			try {
-				return shell.insertText(text, { draftRev: snap.draftRev, start, end }) !== false
+				return shell.insertText(payload, { draftRev: snap.draftRev, start, end }) !== false
 			} catch (err) {
 				return false
 			}

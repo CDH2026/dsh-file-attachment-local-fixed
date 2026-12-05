@@ -28,12 +28,10 @@ const NEEDED = [
   'const ATTACHMENT_DIR',
   'const MAX_BYTES',
   'const BAD_CHARS',
-  'const AUDIT_PATH',
   'function stamp(',
   'async function fileExists(',
   'function decodeBase64(',
   'function cleanName(',
-  'async function auditLog(',
   'const saveIndex',
   'const refCounts',
   'function contentHash(',
@@ -73,17 +71,14 @@ const body = NEEDED.map(extract).join('\n')
 const fsPromises = await import('node:fs/promises')
 const pathMod = await import('node:path')
 const osMod = await import('node:os')
-// 测试用临时 HOME，避免往真实 ~/.dsh 写审计日志
-const TEST_DSH_HOME = await fsPromises.mkdtemp(pathMod.join(osMod.tmpdir(), 'dfa-audit-'))
 const factory = new Function(
-  'createHash', 'access', 'appendFile', 'mkdir', 'readFile', 'stat', 'unlink', 'writeFile',
-  'join', 'resolve', 'sep', 'DSH_HOME',
-  body + '\nreturn { handleSave, handleRelease, ATTACHMENT_DIR, saveIndex, refCounts, AUDIT_PATH }',
+  'createHash', 'access', 'mkdir', 'readFile', 'stat', 'unlink', 'writeFile',
+  'join', 'resolve', 'sep',
+  body + '\nreturn { handleSave, handleRelease, ATTACHMENT_DIR, saveIndex, refCounts }',
 )
 const api = factory(
   (await import('node:crypto')).createHash,
   fsPromises.access,
-  fsPromises.appendFile,
   fsPromises.mkdir,
   fsPromises.readFile,
   fsPromises.stat,
@@ -92,7 +87,6 @@ const api = factory(
   pathMod.join,
   pathMod.resolve,
   pathMod.sep,
-  TEST_DSH_HOME,
 )
 
 let failed = 0
@@ -172,18 +166,6 @@ await check('回收要释放空间：release 后目录里不再有该文件', as
   assert.ok(!all.includes('.trash'), '不应有 .trash 回收区（软删除已撤销）')
 })
 
-await check('每次 release 都写审计日志（可用于定位真凶）', async () => {
-  const r = await api.handleSave(A, { name: 'audited.txt', data: b64('audit') })
-  await api.handleRelease(A, r.path, { refs: 0, reason: 'unit-test', entryKind: 'text' })
-  const log = await readFile(api.AUDIT_PATH, 'utf8')
-  const rows = log.trim().split('\n').map((l) => JSON.parse(l))
-  const unlink = rows.find((x) => x.action === 'release.unlink' && x.target === r.path)
-  assert.ok(unlink !== undefined, '必须有 release.unlink 记录')
-  assert.equal(unlink.reason, 'unit-test', 'reason 必须落进日志')
-  assert.equal(unlink.entryKind, 'text', 'entryKind 必须落进日志')
-  const saved = rows.find((x) => x.action === 'save' && x.path === r.path)
-  assert.ok(saved !== undefined, '必须有 save 记录，才能还原完整生命周期')
-})
 
 await check('release 之后索引不再指向该路径（重新拖入会重新落盘）', async () => {
   const r = await api.handleSave(A, { name: 'reuse.txt', data: b64('reuse') })

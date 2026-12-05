@@ -270,6 +270,24 @@ await check('点「填入」：chip 换成正文 + 卡片消失 + 文件删除',
   })
 })
 
+await check('填入正文前后各留一个空行（独立成段，不与上下文黏连）', async () => {
+  await withFresh(async (probe) => {
+    const shell = makeShell('')
+    probe.bridge.shell = shell
+    probe.bridge.sessionId = 's1'
+    await probe.attachTextCard('长文本内容'.repeat(50))
+    const entry = [...probe.attached.values()][0]
+    shell._state.draft = '上文 '
+    shell._state.occurrences = [{ clipboardText: '@' + entry.path, offset: 3, length: entry.path.length + 1 }]
+    shell._calls.insertText.length = 0
+    probe.replaceDraftRefWithText(entry.path, '正文')
+    const payload = shell._calls.insertText[0].text
+    assert.ok(payload.indexOf('\n\n') === 0, '正文前必须空一行，实际：' + JSON.stringify(payload.slice(0, 6)))
+    assert.ok(payload.endsWith('\n\n'), '正文后必须空一行，实际：' + JSON.stringify(payload.slice(-6)))
+    assert.ok(payload.indexOf('正文') > 0, '正文必须保留')
+  })
+})
+
 await check('落盘失败 → 正文以代码块追加到输入框，不建卡片', async () => {
   await withFresh(async (probe) => {
     const shell = makeShell('')

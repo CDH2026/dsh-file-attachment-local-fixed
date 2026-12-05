@@ -330,7 +330,7 @@
 							if (replaced !== true) appendTextBlockToDraft(text)
 							// 3) 卡片消失 + 副本删除（草稿已无引用，文件没有存在理由了）。
 							detachFile(e.id)
-							try { requestRelease(e.path, 'text-card-inject', 'file') } catch (err) { /* 忽略 */ }
+							try { requestRelease(e.path, 'text-card-inject') } catch (err) { /* 忽略 */ }
 						}
 						return react.createElement('div', {
 							key: e.id,

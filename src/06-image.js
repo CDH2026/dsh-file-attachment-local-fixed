@@ -106,6 +106,13 @@
 			return seg
 		}
 
+		/** 取相对路径的最后一段（"src/a/index.md" → "index.md"）。 */
+		function relBaseName(rel) {
+			if (typeof rel !== 'string' || rel === '') return rel
+			const seg = lastSegment(rel)
+			return seg === '' ? rel : seg
+		}
+
 		// 输入机快照读取：兼容两代 dsh。
 		// 旧版（纯文本机，alpha.2 之前）：shell.snapshot 直接是 InputState；
 		// 新版（Lexical composer，alpha.2 起）：shell.state 是 SnapshotStore，经
@@ -220,38 +227,122 @@
 			try { dt.dropEffect = canAccept ? 'copy' : 'none' } catch (err) { /* 只读 DataTransfer 时忽略 */ }
 		}
 
-		// 拖放/粘贴文件共用核心。source：'drop' | 'paste'
-		// 返回是否已接管事件（false = 纯图片拖放/粘贴，原样交给既有图片路径）
-		function handleFilesEvent(e, files, items, source) {
-			const images = []
-			const docs = [] // { path, name, isDir, file }
+		// ---- 文件夹拖入：递归展开为文件列表 ----
+		//
+		// 只有桌面端/Chromium 的 DataTransferItem.webkitGetAsEntry() 能拿到目录句柄，
+		// 再用 FileSystemDirectoryReader 逐层枚举。浏览器端拿不到目录内容，只能拒绝
+		// （官方文案也承认这是平台限制）。
+		//
+		// 展开是递归的：子目录里的文件也会被平铺出来，路径用原始相对结构拼接，
+		// 保证同名文件（如 a/index.md 与 b/index.md）不会互相覆盖——真正的冲突
+		// 交给宿主 handleSave 的 -1/-2 后缀处理。
+
+		/** 单次展开的文件数上限：防止误拖一个 node_modules 把浏览器卡死。 */
+		const DIR_FLATTEN_LIMIT = 500
+
+		/**
+		 * 递归读取一个目录句柄下的所有文件。
+		 *
+		 * @param {FileSystemDirectoryEntry} dirEntry 目录句柄
+		 * @param {string} prefix 相对前缀（用于给同名文件加区分）
+		 * @param {Array} out 收集结果 [{ file, entry, relPath }]
+		 * @returns {Promise<void>}
+		 */
+		async function flattenDirectory(dirEntry, prefix, out) {
+			const reader = dirEntry.createReader()
+			// readEntries 每次最多返回 100 项，必须循环读到空数组为止
+			// （这是规范行为，不是实现 bug；少循环会静默丢文件）。
+			for (;;) {
+				const batch = await new Promise((resolve) => {
+					try { reader.readEntries(resolve, () => resolve([])) } catch (err) { resolve([]) }
+				})
+				if (!batch || batch.length === 0) break
+				for (const entry of batch) {
+					if (out.length >= DIR_FLATTEN_LIMIT) return
+					if (entry.isDirectory) {
+						await flattenDirectory(entry, prefix + entry.name + '/', out)
+						continue
+					}
+					if (!entry.isFile) continue
+					const file = await new Promise((resolve) => {
+						try { entry.file(resolve, () => resolve(null)) } catch (err) { resolve(null) }
+					})
+					if (file === null) continue
+					out.push({ file, entry, relPath: prefix + entry.name })
+				}
+			}
+		}
+
+		/**
+		 * 把 DataTransfer 拆成「文件」与「目录展开后的文件」两部分。
+		 *
+		 * 目录在桌面端会被递归展开、逐项当作普通文件走后续落盘/引用流程；
+		 * 展开数量超限时截断并提示，避免卡死界面。
+		 *
+		 * @param {Array} items DataTransferItem 列表
+		 * @param {Array} files File 列表
+		 * @returns {Promise<{ files: Array, dirs: number, truncated: boolean }>}
+		 */
+		async function expandDroppedItems(items, files) {
+			const plain = []
+			const fromDirs = []
+			let dirs = 0
+			let truncated = false
 			for (let i = 0; i < files.length; i++) {
 				const file = files[i]
-				// File.type 在剪贴板截图场景下可能为空（浏览器未填充 MIME）；
-				// 回退到 DataTransferItem.type 判定，并创建带正确 MIME 的 File 副本，
-				// 确保 createDrafts 的 imageMediaType 校验通过。
-				const effType = file.type || ((items && items[i]) ? items[i].type : '') || ''
-				if (effType.indexOf('image/') === 0) {
-					// file.type 为空时用 items[i].type 补全，生成新 File 对象
-					images.push(file.type ? file : new File([file], file.name || 'image.png', { type: effType }))
-					continue
-				}
-				let entry = null
 				const item = items ? items[i] : null
+				let entry = null
 				if (item && typeof item.webkitGetAsEntry === 'function') {
 					try { entry = item.webkitGetAsEntry() } catch (err) { entry = null }
 				}
-				let raw = entry ? entry.fullPath : null
-				if (raw === null || raw === undefined) raw = file.path !== void 0 ? file.path : null
-				const isDir = !!(entry && entry.isDirectory)
-				let name = file.name
-				if (name === '' && typeof raw === 'string') { const seg = lastSegment(raw); if (seg !== '') name = seg }
+				if (entry !== null && entry !== void 0 && entry.isDirectory) {
+					dirs += 1
+					const collected = []
+					try {
+						// 用目录名做前缀：拖两个都含 index.md 的目录时不会互相覆盖。
+						await flattenDirectory(entry, entry.name + '/', collected)
+					} catch (err) { /* 枚举失败按空处理，不阻塞其它文件 */ }
+					if (collected.length >= DIR_FLATTEN_LIMIT) truncated = true
+					for (const c of collected) {
+						// 平铺后的显示名带上相对路径，让用户知道它来自哪个子目录。
+						fromDirs.push({ file: c.file, relPath: c.relPath })
+					}
+					continue
+				}
+				plain.push({ file, item })
+			}
+			return { files: plain, fromDirs, dirs, truncated }
+		}
+
+
+		// 拖放/粘贴文件共用核心。source：'drop' | 'paste'
+		// 返回是否已接管事件（false = 纯图片拖放/粘贴，原样交给既有图片路径）
+		async function handleFilesEvent(e, files, items, source) {
+			const images = []
+			const docs = [] // { path, localPath, name, isDir, file, relPath }
+			// 先把目录递归展开成文件：桌面端拖文件夹时，浏览器只给一个目录句柄，
+			// 里头的文件必须自己枚举，否则整个目录会被当成"不可处理"丢弃。
+			const expanded = await expandDroppedItems(items, files)
+			const flatFiles = expanded.files.map((x) => x.file).concat(expanded.fromDirs.map((x) => x.file))
+			const relPathOf = new Map()
+			for (const d of expanded.fromDirs) relPathOf.set(d.file, d.relPath)
+			for (let i = 0; i < flatFiles.length; i++) {
+				const file = flatFiles[i]
+				// File.type 在剪贴板截图场景下可能为空（浏览器未填充 MIME）；
+				// 回退到 DataTransferItem.type 判定，并创建带正确 MIME 的 File 副本，
+				// 确保 createDrafts 的 imageMediaType 校验通过。
+				const effType = file.type || ''
+				if (effType.indexOf('image/') === 0) {
+					images.push(file)
+					continue
+				}
 				// 桌面端优先取真实绝对路径：既用于显示，也用于零拷贝引用。
 				// webUtils.getPathForFile 对剪贴板/合成 File 返回空，属正常情况。
-				const hostPath = isDir ? null : hostPathOf(file)
-				docs.push({ path: resolveDropPath(raw), localPath: hostPath, name, isDir, file })
+				const hostPath = hostPathOf(file)
+				const rel = relPathOf.get(file) || null
+				const name = rel !== null ? rel : file.name
+				docs.push({ path: null, localPath: hostPath, name, isDir: false, file, relPath: rel })
 			}
-
 			// 无输入桥（hero/blank 未就绪）：纯图片交原生图片路径保留行为；含文档则提示不可用
 			if (bridge.shell === null) {
 				if (docs.length === 0) return false
@@ -265,6 +356,8 @@
 			e.preventDefault()
 			e.stopImmediatePropagation()
 			dismissDropOverlay()
+			// 目录展开被截断时说一声，避免用户以为文件丢了
+			if (expanded.truncated) announce('目录文件过多，只展开前 ' + DIR_FLATTEN_LIMIT + ' 个')
 			void runBatch(images, docs)
 			return true
 		}
@@ -285,29 +378,20 @@
 				announce('输入框正忙')
 				return
 			}
-			// 汇总待上传项：图片恒允许；文档按配置扩展名校验；目录拒绝
+			// 汇总待上传项：目录已在 handleFilesEvent 展开成文件，这里一视同仁
 			const items = []
 			for (let i = 0; i < docs.length; i++) {
 				const d = docs[i]
-				items.push({ file: d.file, name: d.name, isImage: false, isDir: d.isDir, localPath: d.localPath || null })
+				items.push({ file: d.file, name: d.name, relPath: d.relPath || null, isImage: false, isDir: d.isDir, localPath: d.localPath || null })
 			}
 			for (let i = 0; i < images.length; i++) {
 				const f = images[i]
 				items.push({ file: f, name: f.name, isImage: true, isDir: false, localPath: hostPathOf(f) })
 			}
-			const pending = []
-			let dirRejected = 0
-			// 不再按扩展名过滤：目录仍然拒绝（浏览器无法可靠枚举），其余一律接受，
+			// 不再过滤任何类型：图片、文档、目录展开后的文件一律接受，
 			// 由图标库按扩展名决定显示哪个图标（未知类型回退通用图标）。
-			for (let i = 0; i < items.length; i++) {
-				const it = items[i]
-				if (it.isDir) { dirRejected += 1; continue }
-				pending.push(it)
-			}
-			if (pending.length === 0) {
-				if (dirRejected > 0) announce('不支持拖入目录')
-				return
-			}
+			// 目录已在 handleFilesEvent 里递归展开成文件，这里不再需要拒绝分支。
+			const pending = items.slice()
 			let inserted = 0
 			let failed = 0
 			let duplicate = 0
@@ -325,7 +409,7 @@
 						const buf = await data.arrayBuffer()
 						const b64 = bytesToBase64(new Uint8Array(buf))
 						if (typeof console !== 'undefined' && console.log) console.log('[dsh-file-attachment] before saveFileToHost', { name, b64len: b64.length })
-						const res = await saveFileToHost(name, b64, bridge.sessionId)
+						const res = await saveFileToHost(baseName, b64, bridge.sessionId)
 						if (typeof console !== 'undefined' && console.log) console.log('[dsh-file-attachment] saved', res.path)
 						// 图片去重与文档同规则：同一路径（宿主去重复用的同一份副本，
 						// 或零拷贝下的同一原图）已经在卡片里 → 不再建第二张卡。
@@ -366,7 +450,7 @@
 							span = { draftRev: snap2.draftRev, start: snap2.draft.length, end: snap2.draft.length }
 						}
 						// chip 插入：label=短文件名（显示用），clipboardText=@完整路径（发送用）
-						const okInsert = shell.insertReference({ source: 'reference', ref: clipboardText, label: name, appearance: 'file', clipboardText: clipboardText }, span)
+						const okInsert = shell.insertReference({ source: 'reference', ref: clipboardText, label: label, appearance: 'file', clipboardText: clipboardText }, span)
 						if (typeof console !== 'undefined' && console.log) console.log('[dsh-file-attachment] image insertReference result', { ok: okInsert, span, name, clipboardText, draftRev: snap2.draftRev })
 						if (okInsert) {
 							inserted += 1
@@ -378,6 +462,10 @@
 					// 文档：零拷贝或落盘 → @路径 引用 + 附件条登记
 					const data = it.file
 					const name = it.name
+					// 平铺自目录的文件，name 形如 "src/index.md"：
+					// 落盘用 basename（工作区里不该出现嵌套路径），卡片显示保留相对路径。
+					const baseName = relBaseName(name)
+					const label = name
 					// 去重 1（零拷贝与拷贝共用）：同一路径已在卡片里 → 不再建卡、不再插重复 chip。
 					// 零拷贝引用的就是原文件路径，路径相同即同一个文件；拷贝模式下宿主按
 					// sha256+文件名去重后也会返回同一路径，于是这里同样命中。
@@ -442,7 +530,7 @@
 					if (okInsert) {
 						inserted += 1
 						// 登记到附件条（图片：data URL 缩略图；文档：类型图标；发送后随 @引用 清空）
-						attachFile({ id: 'fa' + (++faSeq), name, path: savedPath, isImage: false, url: null, size: data.size, sessionId: bridge.sessionId })
+						attachFile({ id: 'fa' + (++faSeq), name: label, path: savedPath, isImage: false, url: null, size: data.size, sessionId: bridge.sessionId })
 					} else failed += 1
 				} catch (err) {
 					failed += 1
@@ -451,10 +539,9 @@
 			}
 			// 成功路径**一律不弹提示**：卡片出现在附件条上就是最好的确认，
 			// 再弹一个 toast 只是噪音（尤其拖入多个文件时会连成一串）。
-			// 只有「用户以为做成了、实际没做成」才需要说话：纯重复、纯失败、纯目录。
+			// 只有「用户以为做成了、实际没做成」才需要说话：纯重复、纯失败。
 			if (inserted === 0) {
 				if (duplicate > 0 && failed === 0) { announce('已在附件条里'); return }
-				if (dirRejected > 0 && failed === 0) { announce('不支持拖入目录'); return }
 				announce('文件处理失败')
 				return
 			}
@@ -469,7 +556,7 @@
 			if (!dt || !hasFiles(dt)) return
 			const files = Array.prototype.slice.call(dt.files)
 			if (files.length === 0) return
-			handleFilesEvent(e, files, dt.items, 'drop')
+			void handleFilesEvent(e, files, dt.items, 'drop')
 		}
 
 		// document 级 paste（capture）：仅当粘贴目标就是 composer 输入表面时接管文件；
@@ -482,7 +569,7 @@
 			if (cd === null || cd === void 0) return
 			const files = Array.prototype.slice.call(cd.files)
 			if (files.length > 0) {
-				handleFilesEvent(e, files, cd.items, 'paste')
+				void handleFilesEvent(e, files, cd.items, 'paste')
 				return
 			}
 			// 大段纯文本：超过阈值转成"文本卡片"，避免直接把几千行灌进输入框。
@@ -569,7 +656,7 @@
 			if (!ok) {
 				// chip 没插进去 → 这张卡片就没有引用，留着会变成孤儿。
 				// 撤回副本，并把正文降级写进输入框末尾，内容不丢。
-				try { requestRelease(path, 'text-card-insert-failed', 'file') } catch (err) { /* 忽略 */ }
+				try { requestRelease(path, 'text-card-insert-failed') } catch (err) { /* 忽略 */ }
 				appendTextBlockToDraft(text)
 				return
 			}
@@ -601,7 +688,9 @@
 			const phase = snap === void 0 || snap === null ? 'plain' : snap.phase
 			if (phase !== 'plain' && phase !== 'command' && phase !== 'claimed') { announce('输入框正忙，文本未能插入'); return }
 			const cur = snap && typeof snap.draft === 'string' ? snap.draft : ''
-			const lead = cur === '' || cur.endsWith('\n') ? '' : '\n'
+			// 空一行再拼：正文是独立的一段，紧贴上文会让两段逻辑黏在一起，
+			// 用户读着断裂，模型解析也容易误判归属。
+			const lead = cur === '' ? '' : (cur.endsWith('\n\n') ? '' : (cur.endsWith('\n') ? '\n' : '\n\n'))
 			const payload = lead + '```\n' + text + '\n```'
 			try {
 				if (typeof shell.insertText === 'function') {
