@@ -310,6 +310,7 @@
 			}
 			let inserted = 0
 			let failed = 0
+			let duplicate = 0
 			for (let i = 0; i < pending.length; i++) {
 				const it = pending[i]
 				try {
@@ -326,6 +327,9 @@
 						if (typeof console !== 'undefined' && console.log) console.log('[dsh-file-attachment] before saveFileToHost', { name, b64len: b64.length })
 						const res = await saveFileToHost(name, b64, bridge.sessionId)
 						if (typeof console !== 'undefined' && console.log) console.log('[dsh-file-attachment] saved', res.path)
+						// 图片去重与文档同规则：同一路径（宿主去重复用的同一份副本，
+						// 或零拷贝下的同一原图）已经在卡片里 → 不再建第二张卡。
+						if (findAttachedByPath(res.path, bridge.sessionId) !== null) { duplicate += 1; continue }
 						const m = formatMention(res.path, false)
 						const clipboardText = m !== undefined ? m : '@' + res.path
 						// 文件条缩略图：data URL（图片已读入内存（buf），直接用 b64 组装，不重复读文件/不用 FileReader）
@@ -374,6 +378,14 @@
 					// 文档：零拷贝或落盘 → @路径 引用 + 附件条登记
 					const data = it.file
 					const name = it.name
+					// 去重 1（零拷贝与拷贝共用）：同一路径已在卡片里 → 不再建卡、不再插重复 chip。
+					// 零拷贝引用的就是原文件路径，路径相同即同一个文件；拷贝模式下宿主按
+					// sha256+文件名去重后也会返回同一路径，于是这里同样命中。
+					const preDedupe = it.localPath !== undefined && it.localPath !== null
+						? findAttachedByPath(it.localPath, bridge.sessionId)
+						: null
+					if (preDedupe !== null) { duplicate += 1; continue }
+
 					// 零拷贝：桌面端且配置为 zero-copy、且该文件有真实路径时，直接引用原路径。
 					// 省掉 read→base64→POST→write 四步，大文件与并发场景收益最大。
 					const useZeroCopy = attachMode === 'zero-copy' && typeof it.localPath === 'string' && it.localPath !== ''
@@ -388,6 +400,12 @@
 						const res = await saveFileToHost(name, b64, bridge.sessionId)
 						savedPath = res.path
 					}
+					// 去重 2（拷贝模式关键路径）：宿主返回的路径如果已经在卡片里，
+					// 说明这次保存命中宿主的内容去重索引（sha256+文件名），复用同一副本。
+					// 此时不能再建第二张卡片——否则一个文件会显示成两张卡，删其中一张还会
+					// 把另一张的 @路径 变成死链。
+					const postDedupe = findAttachedByPath(savedPath, bridge.sessionId)
+					if (postDedupe !== null) { duplicate += 1; continue }
 					const m = formatMention(savedPath, false)
 					const clipboardText = m !== undefined ? m : '@' + savedPath
 					// 每次插入前重取 snapshot（draftRev 随插入递增，span 取当前末尾）
@@ -432,11 +450,15 @@
 				}
 			}
 			if (inserted === 0) {
+				if (duplicate > 0 && failed === 0) { announce('已在附件条里（已去重）'); return }
 				if (dirRejected > 0 && failed === 0) { announce('不支持拖入目录'); return }
 				announce('文件处理失败')
 				return
 			}
-			if (failed > 0) announce(inserted + ' 个已插入 · ' + failed + ' 个已跳过')
+			const notes = [inserted + ' 个已插入']
+			if (duplicate > 0) notes.push(duplicate + ' 个重复已去重')
+			if (failed > 0) notes.push(failed + ' 个已跳过')
+			if (duplicate > 0 || failed > 0) announce(notes.join(' · '))
 		}
 
 		// document 级 drop（capture）：保证先于图片路径的 document 级 bubble 监听器执行
@@ -472,35 +494,59 @@
 		/**
 		 * 把一大段剪贴板文本挂成文本卡片。
 		 *
-		 * 与文件卡片的区别：不落盘、不插 @引用；点击卡片才把全文注入输入框
-		 * （另起一行），因此既能保留内容又不挤占当前输入。文件名仍按时间戳生成，
-		 * 便于用户之后需要时另存。
+		 * 与文件卡片的区别：**不插 @引用**（草稿保持干净），但会按需落盘一份 .txt 到
+		 * 工作区 `.dsh-file-attachment/<日期>/`，让长文本成为工作区里真实可读的文件。
+		 * 点击卡片才把全文注入输入框；注入后卡片消失并回收该副本（见 releaseEntry）。
+		 *
+		 * 落盘是"卡片存活即存在"的语义：
+		 *   - 叉掉卡片 / 草稿侧无引用 → 回收（releaseEntry / pruneAttached）
+		 *   - 点填入 → 卡片消失 + 回收（内容已在草稿里）
+		 *   - 发送完成 → 回收（clearAttachedFor）
 		 *
 		 * @param {string} text 剪贴板纯文本
 		 */
 		async function attachTextCard(text) {
 			// 名字优先取正文首行/首句（见 src/00-text-name.js），提不出才回退时间戳。
 			const name = textCardName(text)
-			// 文本卡片保存原文供注入；不写盘，也不需要释放。
+			const sid = bridge.sessionId
+			// 同一份文本重复粘贴：已经有卡片就不重复建卡，也不重复落盘。
+			// 文本卡片没有 @引用，无法靠路径去重，因此这里按 kind+name+text 判等。
+			for (const e of attached.values()) {
+				if (e.kind !== 'text') continue
+				if (sid !== '' && e.sessionId !== '' && e.sessionId !== sid) continue
+				if (e.name === name && e.text === text) {
+					announce('这段文本已经在卡片里了')
+					return
+				}
+			}
+			// 落盘：路径是卡片存在的凭据，也是回收的依据。
+			// 保存失败（宿主不可用等）不阻塞卡片：降级成纯内存卡片，此时 path 为空、
+			// 不参与回收（isManagedCopy('') 为 false），内容仍可注入。
+			let path = ''
+			let size = text.length
+			try {
+				const bytes = new TextEncoder().encode(text)
+				size = bytes.length
+				if (size > MAX_BYTES) throw new Error('size')
+				const res = await saveFileToHost(name, bytesToBase64(bytes), sid)
+				path = res.path
+				if (typeof res.size === 'number' && res.size > 0) size = res.size
+			} catch (err) {
+				if (typeof console !== 'undefined' && console.warn) console.warn('[dsh-file-attachment] text card save failed', err)
+				announce('已作为文本卡片加入（未能落盘）')
+			}
 			attachFile({
 				id: 'fa' + (++faSeq),
 				name,
-				path: '',            // 无落盘路径：既不会被 @ 引用，也不会被回收
+				path,
 				kind: 'text',
 				text,
 				isImage: false,
 				url: null,
-				size: text.length,
-				sessionId: bridge.sessionId,
+				size,
+				sessionId: sid,
 			})
-			announce('已作为文本卡片加入（' + Math.round(text.length / 1024) + ' KB）')
-		}
-		/** 生成 2026-12-05-1830 形式的时间戳，供文本卡片命名。 */
-		function pasteStamp() {
-			const d = new Date()
-			const p = (n) => String(n).padStart(2, '0')
-			return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
-				+ '-' + p(d.getHours()) + p(d.getMinutes())
+			if (path !== '') announce('已作为文本卡片加入（' + Math.round(size / 1024) + ' KB）')
 		}
 
 		// shell.overlay 槽：frame-wide 浮动层（官方定位：badge / toast / status pill）。

@@ -1,0 +1,180 @@
+// 宿主半「落盘去重 + 引用计数回收」的回归测试。
+//
+// 运行的时机：改了 lib/index.js 里的 handleSave / handleRelease / indexKey 之后。
+//   node tools/test-host-dedupe.mjs
+//
+// 注意：lib/index.js 会 import '@deepseek-ai/dsh-tools' 并读取 peer 依赖，
+// 在插件目录内不一定能解析。因此本测试不直接 import 宿主模块，而是把
+// 被测的两个函数连同其依赖从源码里抽出来在本进程内求值——保证测的是
+// 真正随包发布的代码，而不是一份复制品。
+//
+// 覆盖点：
+//   1. 同内容 + 同文件名 → 复用同一路径（不再产生 a-1.txt）
+//   2. 同内容 + 不同文件名 → 各自落盘（basename 是 chip 的显示文本，不能合并）
+//   3. 同文件名 + 不同内容 → 追加序号，不覆盖
+//   4. 不同工作区根 → 不复用（避免 @路径 指向别的项目）
+//   5. release 仍有 refs 时保留文件；refs=0 时删除并清索引
+//   6. 索引指向的文件被手工删除后，再次保存能自愈
+import assert from 'node:assert/strict'
+import { readFile, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+const SOURCE = new URL('../lib/index.js', import.meta.url)
+
+// 从宿主源码里抽出需要的常量与函数（按声明顺序拼接，避开 import/export）
+const raw = await readFile(SOURCE, 'utf8')
+const NEEDED = [
+  'const ATTACHMENT_DIR',
+  'const MAX_BYTES',
+  'const BAD_CHARS',
+  'function stamp(',
+  'async function fileExists(',
+  'function decodeBase64(',
+  'function cleanName(',
+  'const saveIndex',
+  'const refCounts',
+  'function contentHash(',
+  'function indexKey(',
+  'function retainPath(',
+  'function dropIndexForPath(',
+  'async function handleRelease(',
+  'async function handleSave(',
+]
+
+function extract(startsWith) {
+  const start = raw.indexOf(startsWith)
+  assert.ok(start >= 0, '未找到源码片段：' + startsWith)
+  // 只有 `const x = ...` 这种单行常量按行截；函数（含 async）要按花括号配平。
+  if (startsWith.startsWith('const ')) {
+    const nl = raw.indexOf('\n', start)
+    return raw.slice(start, nl)
+  }
+  let depth = 0
+  let parens = 0
+  let begun = false
+  for (let i = start; i < raw.length; i++) {
+    const c = raw[i]
+    // 参数列表里的默认值可能含 {}（如 opts = {}），parens>0 时不计花括号
+    if (c === '(') parens += 1
+    else if (c === ')') parens -= 1
+    else if (c === '{' && parens <= 0) { depth += 1; begun = true }
+    else if (c === '}' && parens <= 0) {
+      depth -= 1
+      if (begun && depth === 0) return raw.slice(start, i + 1)
+    }
+  }
+  throw new Error('花括号未配平：' + startsWith)
+}
+
+const body = NEEDED.map(extract).join('\n')
+const factory = new Function(
+  'createHash', 'access', 'mkdir', 'readFile', 'stat', 'unlink', 'writeFile',
+  'join', 'resolve', 'sep',
+  body + '\nreturn { handleSave, handleRelease, ATTACHMENT_DIR, saveIndex, refCounts }',
+)
+const api = factory(
+  (await import('node:crypto')).createHash,
+  (await import('node:fs/promises')).access,
+  (await import('node:fs/promises')).mkdir,
+  (await import('node:fs/promises')).readFile,
+  (await import('node:fs/promises')).stat,
+  (await import('node:fs/promises')).unlink,
+  (await import('node:fs/promises')).writeFile,
+  (await import('node:path')).join,
+  (await import('node:path')).resolve,
+  (await import('node:path')).sep,
+)
+
+let failed = 0
+function check(label, fn) {
+  return Promise.resolve()
+    .then(fn)
+    .then(() => { console.log('PASS  ' + label) })
+    .catch((err) => { failed += 1; console.log('FAIL  ' + label + '\n      ' + (err && err.message ? err.message : err)) })
+}
+
+const b64 = (s) => Buffer.from(s, 'utf8').toString('base64')
+const roots = []
+async function mkRoot() {
+  const dir = await mkdtemp(join(tmpdir(), 'dfa-dedupe-'))
+  roots.push(dir)
+  return dir
+}
+
+const A = await mkRoot()
+const B = await mkRoot()
+
+await check('同内容 + 同文件名 → 复用同一路径', async () => {
+  const r1 = await api.handleSave(A, { name: 'note.txt', data: b64('hello') })
+  const r2 = await api.handleSave(A, { name: 'note.txt', data: b64('hello') })
+  assert.equal(r1.deduped, false)
+  assert.equal(r2.deduped, true)
+  assert.equal(r1.path, r2.path)
+  const sub = join(A, api.ATTACHMENT_DIR, new Date().toISOString().slice(0, 10))
+  const files = await readdir(sub)
+  assert.deepEqual(files, ['note.txt'], '不应产生 note-1.txt，实际：' + files.join(','))
+})
+
+await check('同内容 + 不同文件名 → 各自落盘', async () => {
+  const r1 = await api.handleSave(A, { name: 'x.txt', data: b64('same-body') })
+  const r2 = await api.handleSave(A, { name: 'y.txt', data: b64('same-body') })
+  assert.notEqual(r1.path, r2.path, '不同文件名不能合并，否则 chip 显示名会错')
+  assert.equal(r2.deduped, false)
+})
+
+await check('同文件名 + 不同内容 → 追加序号不覆盖', async () => {
+  const r1 = await api.handleSave(A, { name: 'dup.txt', data: b64('v1') })
+  const r2 = await api.handleSave(A, { name: 'dup.txt', data: b64('v2') })
+  assert.notEqual(r1.path, r2.path)
+  assert.ok(r2.path.endsWith('dup-1.txt'), '实际：' + r2.path)
+  assert.equal(await readFile(r1.path, 'utf8'), 'v1')
+  assert.equal(await readFile(r2.path, 'utf8'), 'v2')
+})
+
+await check('不同工作区根 → 不复用', async () => {
+  const r1 = await api.handleSave(A, { name: 'cross.txt', data: b64('cross') })
+  const r2 = await api.handleSave(B, { name: 'cross.txt', data: b64('cross') })
+  assert.notEqual(r1.path, r2.path, '跨工作区复用会让 @路径 指向别的项目')
+  assert.ok(r2.path.startsWith(B), '实际：' + r2.path)
+})
+
+await check('release 传 refs>0 → 保留文件，refs=0 → 删除', async () => {
+  const r = await api.handleSave(A, { name: 'shared.txt', data: b64('shared') })
+  const kept = await api.handleRelease(A, r.path, { refs: 1 })
+  assert.equal(kept.removed, false)
+  assert.equal(kept.retained, true)
+  assert.equal(await readFile(r.path, 'utf8'), 'shared')
+  const gone = await api.handleRelease(A, r.path, { refs: 0 })
+  assert.equal(gone.removed, true)
+  await assert.rejects(readFile(r.path, 'utf8'))
+})
+
+await check('release 之后索引不再指向已删路径', async () => {
+  const r = await api.handleSave(A, { name: 'reuse.txt', data: b64('reuse') })
+  await api.handleRelease(A, r.path, { refs: 0 })
+  const again = await api.handleSave(A, { name: 'reuse.txt', data: b64('reuse') })
+  assert.equal(again.deduped, false, '旧索引必须被清掉，否则会复用死路径')
+  assert.equal(await readFile(again.path, 'utf8'), 'reuse')
+})
+
+await check('索引文件被手工删除后再次保存能自愈', async () => {
+  const r = await api.handleSave(A, { name: 'heal.txt', data: b64('heal') })
+  await rm(r.path)
+  const again = await api.handleSave(A, { name: 'heal.txt', data: b64('heal') })
+  assert.equal(again.deduped, false)
+  assert.equal(await readFile(again.path, 'utf8'), 'heal')
+})
+
+await check('release 拒绝附件目录之外的路径', async () => {
+  const outside = join(A, 'secret.txt')
+  await writeFile(outside, 'nope')
+  const res = await api.handleRelease(A, outside, { refs: 0 })
+  assert.equal(res.removed, false)
+  assert.equal(await readFile(outside, 'utf8'), 'nope')
+})
+
+for (const dir of roots) await rm(dir, { recursive: true, force: true })
+
+console.log(failed === 0 ? '\n全部通过' : `\n${failed} 项失败`)
+process.exit(failed === 0 ? 0 : 1)

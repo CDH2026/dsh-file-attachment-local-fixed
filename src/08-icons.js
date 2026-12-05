@@ -259,15 +259,10 @@
 			}
 			const rail = react.createElement('div', { className: 'dfa-rail', ref: railRef },
 				entries.map(e => {
-					const onRemove = () => {
-						// 先按 chip 精确清掉草稿中指向该文件的引用
-						try { removeDraftRefs(e.path) } catch (err) { /* 忽略：引用清理失败不阻塞移除 */ }
-						// 顺序要求：先摘除条目，再回收。requestRelease 会遍历 attached
-						// 判断"是否还有其它条目共用同一路径"；若不先摘除自己，
-						// 该检查永远为真，回收永不触发。
-						detachFile(e.id)
-						try { requestRelease(e.path) } catch (err) { /* 忽略：回收失败不阻塞移除 */ }
-					}
+					// 移除：清草稿引用 → 摘除条目 → 回收独占副本（顺序见 HANDOFF §6.2）。
+					// 文本卡片从不插 @引用，因此不需要扫草稿（sweepDraft=false）：
+					// 让它去扫只会白跑，还可能误删用户手工输入的、恰好指向同名 .txt 的引用。
+					const onRemove = () => { releaseEntry(e, e.kind !== 'text') }
 					if (e.isImage && e.url) {
 						// 缩略图点击放大：openLightbox 定义在后面的模块里，函数声明会提升，
 						// 调用时机（用户点击）远晚于模块求值，因此这里直接引用是安全的。
@@ -290,25 +285,59 @@
 							FaRemoveButton(onRemove),
 						)
 					}
-					// 文本卡片：不落盘、不插引用，点击把全文另起一行注入输入框。
+					// 文本卡片：不插引用，点击把全文另起一行注入输入框；注入后卡片消失并回收副本。
 					// meta 行显示操作提示与体积，让"点了会发生什么"一眼可见。
 					if (e.kind === 'text') {
 						const injectText = () => {
 							const shell = bridge.shell
-							if (shell === null || typeof shell.setDraft !== 'function') {
+							if (shell === null) {
 								announce('输入框不可用')
 								return
 							}
+							const snap = readShellSnapshot(shell)
+							// 发送进行中不动草稿：此刻插入的文字会落在正在提交的草稿上。
+							// runBatch 有同样的 phase 前置检查，这里保持一致。
+							const phase = snap === void 0 || snap === null ? 'plain' : snap.phase
+							if (phase !== 'plain' && phase !== 'command' && phase !== 'claimed') {
+								announce('输入框正忙')
+								return
+							}
+							const cur = snap && typeof snap.draft === 'string' ? snap.draft : ''
+							// 另起一行：当前草稿非空且不以换行结尾时补一个换行。
+							const lead = cur === '' || cur.endsWith('\n') ? '' : '\n'
+							const payload = lead + e.text
 							try {
-								const snap = readShellSnapshot(shell)
-								const cur = snap && typeof snap.draft === 'string' ? snap.draft : ''
-								// 另起一行：当前草稿非空且不以换行结尾时补一个换行。
-								const lead = cur === '' || cur.endsWith('\n') ? '' : '\n'
-								shell.setDraft(cur + lead + e.text)
-								announce('已填入输入框')
+								// 必须走 insertText 而不是 setDraft：setDraft 会 root.clear() 后重建段落，
+								// 草稿里已有的 @引用 chip 会被全部拍平成纯文本（HANDOFF §6.3）。
+								// 插入点取 caretSpan()（detect 坐标），与 runBatch 插入 chip 同款。
+								if (typeof shell.insertText === 'function') {
+									let span
+									if (typeof shell.caretSpan === 'function') {
+										const cs = shell.caretSpan()
+										span = { draftRev: snap.draftRev, start: cs.start, end: cs.end }
+									} else {
+										span = { draftRev: snap.draftRev, start: snap.draft.length, end: snap.draft.length }
+									}
+									const ok = shell.insertText(payload, span)
+									if (ok === false) {
+										announce('填入失败')
+										return
+									}
+								} else if (typeof shell.setDraft === 'function') {
+									// 兜底：无 insertText 的旧宿主才整篇重写（会拍平 chip，属已知代价）
+									shell.setDraft(cur + payload)
+								} else {
+									announce('输入框不可用')
+									return
+								}
 							} catch (err) {
 								announce('填入失败')
+								return
 							}
+							// 内容已进草稿 → 卡片使命结束。移除卡片并回收落盘副本
+							// （同一文件若还被别的卡片共用，requestRelease 会因计数>0 而保留）。
+							releaseEntry(e, false)
+							announce('已填入输入框')
 						}
 						return react.createElement('div', {
 							key: e.id,

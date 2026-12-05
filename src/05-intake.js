@@ -14,11 +14,33 @@
 
 		// ---- 已附加文件（待发送）：runBatch 插入 @路径 成功后登记，FaAttachments（输入框内附件条）渲染，发送后清空 ----
 		let faSeq = 0
-		const attached = new Map() // id -> { id, name, path, isImage, url, sessionId }
+		const attached = new Map() // id -> { id, name, path, isImage, url, sessionId, kind?, text? }
 		const attachedListeners = new Set() // 变化订阅（FaAttachments 重渲染）
 		function emitAttached() { for (const fn of attachedListeners) { try { fn() } catch (err) { /* 忽略 */ } } }
+		/**
+		 * 按路径查已登记的条目（去重判定用）。
+		 *
+		 * 路径本身就是「内容 + 文件名」的规范化结果：
+		 * 拷贝模式下宿主按 sha256+文件名去重后返回同一路径；零拷贝模式下路径就是原文件。
+		 * 因此两条同路径 = 同一个附件，不该再建第二张卡片。
+		 *
+		 * @param {string} p 绝对路径
+		 * @param {string} sid 当前会话 id
+		 * @returns {object|null} 命中的条目
+		 */
+		function findAttachedByPath(p, sid) {
+			if (typeof p !== 'string' || p === '') return null
+			for (const e of attached.values()) {
+				if (e.path !== p) continue
+				// 同一会话内算重复；空 sessionId（桥未就绪时粘贴）一律视为当前会话。
+				if (sid !== '' && e.sessionId !== '' && e.sessionId !== sid) continue
+				return e
+			}
+			return null
+		}
 		function attachFile(entry) { attached.set(entry.id, entry); emitAttached() }
 		function detachFile(id) { if (attached.delete(id)) emitAttached() }
+
 		/**
 		 * 判定一个路径是否是插件保存的副本（可回收）。
 		 * 零拷贝引用的原始文件位于用户自己的目录，绝不回收。
@@ -30,19 +52,24 @@
 		/**
 		 * 请求宿主删除一个不再被引用的附件副本。
 		 *
-		 * 调用前必须已确认：草稿不再引用该路径、且没有其它附件条目指向它。
-		 * 失败只记日志，不影响移除操作本身。
+		 * 调用前必须已确认：草稿不再引用该路径、且没有其它附件条目指向它
+		 * （见 releaseEntry 的调用顺序）。失败只记日志，不影响移除操作本身。
+		 *
+		 * 传 refs = 当前仍在 attached 里、指向同一路径的条目数（宿主据此递减引用计数，
+		 * 归零才真正 unlink）。宿主重启后计数丢失也无害：传 0 就是直接删。
 		 *
 		 * @param {string} p 附件绝对路径
 		 */
 		function requestRelease(p) {
 			if (!isManagedCopy(p)) return
-			// 仍有其它条目指向同一路径 → 不能删
-			for (const e of attached.values()) if (e.path === p) return
+			// 仍有其它条目指向同一路径 → 不能删（宿主侧计数兜底，这里先短路省一次请求）
+			let refs = 0
+			for (const e of attached.values()) if (e.path === p) refs += 1
+			if (refs > 0) return
 			void fetch('/dsh-file-attachment/release', {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
-				body: JSON.stringify({ path: p, sessionId: bridge.sessionId }),
+				body: JSON.stringify({ path: p, sessionId: bridge.sessionId, refs: 0 }),
 			}).then((r) => r.json()).then((env) => {
 				if (typeof console !== 'undefined' && console.log) {
 					console.log('[dsh-file-attachment] release', p, env && env.ok ? env.value : env)
@@ -51,17 +78,42 @@
 				if (typeof console !== 'undefined' && console.warn) console.warn('[dsh-file-attachment] release failed', err)
 			})
 		}
+		/**
+		 * 移除一张卡片，并回收它独占的工作区副本。
+		 *
+		 * 顺序是硬约束（见 HANDOFF §6.2）：先把条目从 attached 里摘掉，
+		 * 再请求回收——否则 requestRelease 遍历 attached 时永远能看见自己。
+		 *
+		 * @param {object} e 附件条目
+		 * @param {boolean} [sweepDraft] 是否顺带清掉草稿里指向它的 @引用
+		 */
+		function releaseEntry(e, sweepDraft) {
+			if (e === null || e === void 0) return
+			if (sweepDraft === true) {
+				try { removeDraftRefs(e.path) } catch (err) { /* 忽略：引用清理失败不阻塞移除 */ }
+			}
+			detachFile(e.id)
+			try { requestRelease(e.path) } catch (err) { /* 忽略：回收失败不阻塞移除 */ }
+		}
+
 		function clearAttachedFor(sid) {
 			let changed = false
+			const doomed = []
 			for (const [id, e] of attached) {
 				if (e.sessionId !== sid) continue
-				// 文本卡片没进草稿，发送事件与它无关；若一并清空，用户还没点「填入」就丢了内容。
-				// 未注入的文本卡片保留，注入过的由用户点卡片或移除按钮处理。
+				// 文本卡片不插 @引用，发送与它无关：草稿清空既不代表内容已送达，
+				// 也不该吞掉用户还没点「填入」的文本。它的生命周期只由
+				// 「点填入」或「叉掉」两条用户动作终结（见 releaseEntry）。
 				if (e.kind === 'text') continue
 				attached.delete(id)
+				doomed.push(e)
 				changed = true
 			}
 			if (changed) emitAttached()
+			// 先全部摘除再回收：requestRelease 需要看到"其余条目已不在"，才能判定独占。
+			for (const e of doomed) {
+				try { requestRelease(e.path) } catch (err) { /* 忽略：回收失败不影响清理 */ }
+			}
 		}
 		// 草稿侧删除同步：occ 为当前草稿的 chip 投影；某卡片路径已无对应 @引用 chip 时移除该卡片。
 		// 只比对 clipboardText（chip 投影为 @路径 / @"路径"），避免误删仍在草稿中的条目。
@@ -74,9 +126,10 @@
 				if (typeof o.ref === 'string' && o.ref !== '') live.add(o.ref)
 			}
 			let changed = false
+			const doomed = []
 			for (const [id, e] of attached) {
 				if (e.sessionId !== sid) continue
-				// 文本卡片不落在草稿里，没有路径也没有 @引用，因此不参与「引用消失即移除」判定。
+				// 文本卡片不落在草稿里，没有 @引用，因此不参与「引用消失即移除」判定。
 				// 否则它会在下一轮 400ms 轮询中被当成孤儿删掉——这正是「只剩提示、卡片消失」的成因。
 				if (e.kind === 'text') continue
 				// 没有路径的条目同样不该按引用判定。
@@ -85,10 +138,17 @@
 				const quoted = '@"' + e.path + '"'
 				if (live.has(plain) || live.has(quoted) || live.has(e.path)) continue
 				attached.delete(id)
+				doomed.push(e)
 				changed = true
 			}
 			if (changed) emitAttached()
+			// 用户在草稿里删掉了 chip（或直接清空草稿）→ 对应卡片已消失，
+			// 它独占的落盘副本也必须跟着回收，否则就是没人引用的垃圾文件。
+			for (const e of doomed) {
+				try { requestRelease(e.path) } catch (err) { /* 忽略：回收失败不影响清理 */ }
+			}
 		}
+
 
 		// 附件条移除时清除草稿中指向给定路径的引用。
 		// 关键事实（dsh-client-ui-conversation 的 $composerLayout）：每个 @引用 chip 是独立

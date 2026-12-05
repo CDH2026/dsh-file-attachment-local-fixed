@@ -74,9 +74,19 @@ node tools/emit-themes.mjs build/themes themes
 
 # 命名规则回归测试
 node tools/test-text-name.mjs
+
+# 宿主去重/回收回归测试（落盘去重、引用计数、路径校验）
+node tools/test-host-dedupe.mjs
+
+# 客户端卡片生命周期测试（填入/叉掉/删chip 三条路径 + 去重）
+node tools/test-card-lifecycle.mjs
 ```
 
-`tools/` 里保留的 8 个文件都是长期需要的；此前 20+ 个一次性重构脚本已删除。
+`tools/` 里保留的都是长期需要的；此前 20+ 个一次性重构脚本已删除。
+
+> `test-host-dedupe.mjs` 不 import `lib/index.js`（它依赖 `@deepseek-ai/dsh-tools`，
+> 插件目录里解析不到），而是从源码里抽出被测函数在本进程求值——测的仍是随包发布的代码。
+> `test-card-lifecycle.mjs` 用最小 DOM/React 桩求值拼接产物，并插入探针取到闭包内部函数。
 
 **打包安装**：
 ```sh
@@ -96,34 +106,47 @@ dsh plugin --profile desktop add file:<tgz 绝对路径>
 | 附件条 | 64px 缩略图 / 240×64 文件卡，滚轮横滑 + 边缘箭头 |
 | 图标主题 | 三套内置，设置页切换，缺图标时显示扩展名徽标 |
 | 零拷贝 | 桌面端直接 `@原路径`，不复制；默认开启，可切拷贝 |
-| 附件回收 | `POST /release`，只删 `.dsh-file-attachment/` 内普通文件 |
-| 剪贴板长文本 | >2000 字符转文本卡片，点击注入输入框 |
-| 删除同步 | 删草稿 chip → 卡片消失 |
+| 附件回收 | `POST /release`，只删 `.dsh-file-attachment/` 内普通文件；带引用计数 |
+| 落盘去重 | 内容 sha256 + 文件名 + 工作区根相同 → 复用同一副本，不再堆 `a-1.txt` |
+| 附件去重 | 同一路径已在附件条里 → 不再重复建卡（零拷贝与拷贝统一） |
+| 剪贴板长文本 | >2000 字符转文本卡片；**落盘成工作区 .txt**，点填后卡片消失并回收 |
+| 删除同步 | 删草稿 chip / 叉卡片 / 点填入 → 卡片消失并回收副本 |
 | 备选徽标 | 透明背景 + 淡蓝扩展名文字，深色模式换色 |
 
 ---
 
 ## 6. 已知坑（改代码前必读）
 
-1. **`pruneAttached` / `clearAttachedFor` 会误删无路径条目**
-   文本卡片 `path` 为空、没有 `@引用`，曾被 400ms 轮询当孤儿删掉（表现为「只有提示、卡片消失」）。
-   现已有 `if (e.kind === 'text') continue` 与空 path 跳过。**新增任何无路径条目类型，必须同步加分支。**
+1. **文本卡片的生命周期只由两个用户动作终结**
+   文本卡片**不插 `@引用`**（草稿保持干净），所以它不能按「草稿里还有没有引用」判定存活。
+   `pruneAttached` / `clearAttachedFor` 里都有 `if (e.kind === 'text') continue`。
+   它的消亡只有两条路：**点「填入到输入框」**（`releaseEntry(e,false)`）与**叉掉卡片**
+   （`releaseEntry(e,false)`）。发送消息**不会**清掉它——草稿清空不代表用户想丢内容。
+   **新增任何无路径/无引用条目类型，必须同步加分支。**
 
-2. **`detachFile` 必须在 `requestRelease` 之前调用**
-   `requestRelease` 靠遍历 `attached` 判断「是否还有其它条目共用同一路径」；
+2. **`releaseEntry` 的顺序是硬约束**
+   先 `removeDraftRefs` → 再 `detachFile` → 最后 `requestRelease`。
+   `requestRelease` 靠遍历 `attached` 判断「是否还有其它条目共用同一路径」，
    若不先摘除自己，检查恒为真，回收永远不触发。
 
 3. **`setDraft` 会清空所有 Lexical 节点**
-   移除草稿引用必须走 `shell.insertText('', span)` 按 chip 的 detect span 精确删除，
-   不能用 `setDraft` 重写全文，否则其余 chip 全被拍平。
+   写入草稿一律走 `shell.insertText(text, span)`（`span` 用 `caretSpan()` 的 detect 坐标），
+   `setDraft` 只在宿主没有 `insertText` 时兜底。移除引用走 `shell.insertText('', span)` 按 chip 的 detect span 精确删除，
+   **不要用 `setDraft` 重写全文**，否则其余 chip 全被拍平。
+   文本卡片「填入」同样受此约束——它插进去的是纯文本，但草稿里可能已有别人的 chip。
 
-4. **回收路由的路径前缀校验必须带分隔符**
+4. **同一路径 = 同一个附件（去重的唯一判据）**
+   拷贝模式下宿主按「sha256 + 文件名 + 工作区根」去重并复用同一路径，零拷贝模式下路径就是原文件。
+   两条路殊途同归：**路径相同即重复**，由 `findAttachedByPath` 判定。
+   不要去算内容哈希——客户端拿不到一致的文件字节（图片会先缩放）。
+
+5. **回收路由的路径前缀校验必须带分隔符**
    `base + sep` 而非 `base`，否则 `.dsh-file-attachment-evil` 能绕过。
 
-5. **`src/02-adapters.js` 是生成文件**
+6. **`src/02-adapters.js` 是生成文件**
    改 `lib/icon-adapters.js`，不要改它；下次构建会覆盖。
 
-6. **构建脚本会剥离 `export` 关键字**
+7. **构建脚本会剥离 `export` 关键字**
    `src/` 下模块可写成 ES 模块便于单测，但拼接产物里不能有 `export`。
 
 ---
