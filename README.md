@@ -73,6 +73,66 @@ safeCall('registerRoutes', () => registerRoutes(ctx))
 另外 `registerRoutes` 的守卫由「仅测 `undefined`」加强为同时拦截
 `null` 与缺少 `register` 方法的情况。
 
+## 0.8.0：图标适配器 + 三套变体 + 不限类型 + 绑定额外图标
+
+### 9. 图标层抽象为适配器（换库不再改渲染代码）
+
+渲染代码此前直接认识 material-icon-theme。现在中间多了一层
+[`lib/icon-adapters.js`](lib/icon-adapters.js)，只暴露一套接口：
+
+| 接口 | 作用 |
+| --- | --- |
+| `createThemeProvider(data, meta)` | 用一份主题数据构造 provider |
+| `provider.resolve(fileName, variantId)` | 文件名 → 图标几何 `{ box, body }` |
+| `provider.buildIndex(variantId)` | 设置页预览用的 `[{ ext, icon, box, body }]` |
+| `resolveWithBindings(provider, bindings, …)` | 在 provider 之上叠加用户绑定 |
+
+`FaFileIcon` 只调用 `resolveWithBindings`，因此**换主题或换图标库＝换一个 provider
+实现**，渲染、设置页、预览网格都不需要改。新增图标库时要做的事：
+写一个满足上述接口的 provider，在内联数据里加一份主题，然后在 `faCurrentProvider()`
+里按 `iconTheme` 分派。
+
+### 10. 三套变体全部内置
+
+| 变体 | 说明 | 覆盖情况 |
+| --- | --- | --- |
+| `default` | 上游默认配色 | 590 图标 / 1393 扩展名 / 2158 文件名 |
+| `light` | 上游浅色专用图标 | 覆盖 32 条扩展名 + 179 条文件名（如 `toml` → `toml_light`） |
+| `highContrast` | 上游高对比度 | 上游该表为空，与 default 等价，保留接口以便上游补充 |
+
+变体在**构建期**合并进各自的映射表，运行时不做任何变体判断逻辑。
+
+### 11. 上传不再限制扩展名
+
+设置页原来的「文档 / 代码 / 配置文件」三张白名单已整体删除：
+`DEFAULT_TYPES`、`allowedTypes`、`allowedExts`、`rebuildAllowed`、`pickTypes`、
+`normalizeList`、`addExt`、`removeExt`、`FaExtGroup` 全部移除。现在任何文件
+（视频、音频、压缩包、字体、未知类型…）都能拖入，图标按扩展名/文件名匹配，
+未知类型回退通用 `file` 图标。目录仍然拒绝（浏览器无法可靠枚举其内容）。
+
+### 12. 设置页改为图标主题 + 预览网格 + 绑定
+
+新设置页内容：
+
+- **主题信息**：当前 provider 名称、版本、来源（material-icon-theme，MIT）
+- **变体切换**：默认 / 浅色 / 高对比度，即时预览
+- **图标网格**：按扩展名列出全部映射，支持搜索过滤；点击任一格为该扩展名指定图标
+- **绑定**：`{ ext, name }` 两级覆盖，优先于主题映射，保存在配置文件里
+
+配置结构（`~/.dsh/file-attachment.json`）：
+
+```json
+{
+  "iconTheme": "material",
+  "iconVariant": "default",
+  "bindings": { "ext": { "qqq": "python" }, "name": {} },
+  "vlm": { "baseURL": "...", "apiKey": "...", "model": "...", "thinkingType": "disabled", "timeout": 60 }
+}
+```
+
+自定义绑定也支持内联 SVG（`custom:` 前缀存 `{ box, body }`），这样某个扩展名没有
+合适图标时可以直接贴一个自己的 SVG，换机器时随配置一起带走。
+
 ## 0.6.6：自包含类型徽标 + 附件条翻页 + 草稿删除同步
 
 ### 6. 类型徽标改为自包含实现

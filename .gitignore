@@ -1,0 +1,4 @@
+# build/ 是 tools/build-icons.mjs 从 npm 包 material-icon-theme 生成的中间产物，
+# 已被 tools/assemble-client.mjs 内联进 lib/client.js；不进版本库，避免 1.6 MB JSON 跟着提交。
+# 复现：node tools/build-icons.mjs <material-icon-theme 解包目录> build/icons.json
+build/
