@@ -82,7 +82,7 @@ const pathMod = await import('node:path')
 const osMod = await import('node:os')
 const factory = new Function(
   'createHash', 'access', 'mkdir', 'readFile', 'stat', 'unlink', 'writeFile',
-  'join', 'resolve', 'sep', 'basename',
+  'join', 'resolve', 'sep', 'basename', 'audit',
   body + '\nreturn { handleSave, handleRelease, ATTACHMENT_DIR, saveIndex, refCounts, handleReserve, handleFill, handlePendingState }',
 )
 const api = factory(
@@ -97,6 +97,7 @@ const api = factory(
   pathMod.resolve,
   pathMod.sep,
   pathMod.basename,
+  async () => {}, // audit: no-op
 )
 
 let failed = 0
