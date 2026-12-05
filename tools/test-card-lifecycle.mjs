@@ -116,7 +116,7 @@ function loadWithProbe(fetchLog) {
   const probe =
     '\n\t\tglobalThis.__DFA_PROBE__ = { attachFile, attached, detachFile, releaseEntry, ' +
     'requestRelease, findAttachedByPath, pruneAttached, clearAttachedFor, attachTextCard, ' +
-    'replaceDraftRefWithText, appendTextBlockToDraft, emitAttached, isManagedCopy, bridge, saveFileToHost };\n\t\t'
+    'replaceDraftRefWithText, appendTextBlockToDraft, emitAttached, isManagedCopy, bridge, saveFileToHost, runPendingSweep, queueSweep, markSentPath, sentPaths };\n\t\t'
   const marker = '\n\t\texports.apply = apply'
   const idx = tail.lastIndexOf(marker)
   assert.ok(idx > 0, '未找到 factory 的 exports.apply 语句')
@@ -427,6 +427,44 @@ await check('手动删光所有 chip：卡片移除但【保留文件】（保�
     assert.equal(log.filter((c) => c.url === '/dsh-file-attachment/release').length, 0,
       '草稿清空一律保留文件：误删不可逆，孤儿只占空间（0.18.0 的教训）')
 })
+})
+
+await check('聊天区登记过的路径 = 已发送，延迟清扫不得回收', async () => {
+  await withFresh(async (probe, log) => {
+    probe.bridge.shell = makeShell('')
+    probe.bridge.sessionId = 's1'
+    const p = 'C:/ws/.dsh-file-attachment/2026-12-05/sent.md'
+    probe.attachFile({ id: 'f1', name: 'sent.md', path: p, isImage: false, url: null, size: 10, sessionId: 's1', status: 'ready' })
+    // 模拟：消息已发出并在聊天区渲染过 → markSentPath 登记
+    probe.markSentPath(p)
+    probe.pruneAttached('s1', [{ clipboardText: '@' + p, offset: 0, length: 3 }], true)
+    probe.pruneAttached('s1', [], true)
+    // 手动驱动一次清扫判定（等价于 CONFIRM_MS 到期）
+    probe.runPendingSweep()
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal(log.filter((c) => c.url === '/dsh-file-attachment/release').length, 0,
+      '已在聊天区出现的路径属于已发送消息，绝不能删')
+  })
+})
+
+await check('从未进过聊天区的路径 = 手动删除，延迟清扫应回收', async () => {
+  await withFresh(async (probe, log) => {
+    probe.bridge.shell = makeShell('')
+    probe.bridge.sessionId = 's1'
+    const p = 'C:/ws/.dsh-file-attachment/2026-12-05/manual.md'
+    probe.attachFile({ id: 'f1', name: 'manual.md', path: p, isImage: false, url: null, size: 10, sessionId: 's1', status: 'ready' })
+    // 只进过草稿，从未在聊天区出现 → 是手动删光。
+    // 直接驱动延迟清扫（等价于 CONFIRM_MS 到期后的判定）。
+    // 先摘卡片（等价于 tick 里的 clearAttachedFor），再交给延迟清扫判定。
+    const entry = [...probe.attached.values()][0]
+    probe.attached.clear()
+    probe.queueSweep('s1', [entry])
+    probe.runPendingSweep(false)
+    await new Promise((r) => setTimeout(r, 30))
+    const rel = log.filter((c) => c.url === '/dsh-file-attachment/release')
+    assert.equal(rel.length, 1, '手动删除的孤儿应当被清理，实际回收 ' + rel.length + ' 个')
+    assert.equal(JSON.parse(rel[0].opts.body).reason, 'draft-cleared-manual')
+  })
 })
 
 await check('发送后立即清空 occ：绝不回收（0.18.0 十二个文件全删事故）', async () => {

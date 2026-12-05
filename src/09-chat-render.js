@@ -84,27 +84,59 @@
 		//
 		// 做法：把渲染过的引用路径收集起来，批量问宿主「还在不在」，
 		// 不存在的路径记进 missingRefs，下次渲染时把 chip 标灰 + 加删除线 + 改 title。
-		// 只在路径集合变化时重新探测，避免每条消息都发请求。
+		//
+		// **缓存必须会过期。**（0.19.0 的事故）
+		// 曾经的实现用 probedRefs 永久记住"探过了"，于是：
+		//   用户上一轮上传的文件被删 → 探测结果 cached 为 missing
+		//   → 用户重新上传同名文件（路径完全相同）→ chip 仍显示"已失效"
+		// 文件明明就在磁盘上，界面却骗人，比不显示更糟。
+		//
+		// 现在分两级：
+		//   存在的路径  → PROBE_OK_TTL 内不再重复问（省请求）
+		//   失效的路径  → PROBE_MISS_TTL 后自动重验（让恢复变得可见）
 		const missingRefs = new Map() // path -> 首次发现失效的时间戳
-		const probedRefs = new Set()  // 已探测过的路径（含存在的），避免重复请求
+		const probedAt = new Map()    // path -> 上次探测的时间戳（存在或不存在都记）
+
+		// 聊天区**渲染过的引用路径**集合。
+		//
+		// 这是"这条附件是否真的发出去了"的唯一可靠证据：
+		// 消息发出后才会被渲染，渲染时才会登记到这里。
+		// 草稿里手动删光 chip 不会产生新消息，因而这些路径永远不会出现在这里。
+		//
+		// 用途见 08-icons.js 的 pendingSweep：草稿清空后延迟确认，
+		// 只有**没进过聊天区**的条目才回收，从而在不误删发送文件的前提下
+		// 也能清理"全选删除"留下的孤儿。
+		const sentPaths = new Set()
+		/** 登记一个已在聊天区渲染过的引用路径。 */
+		function markSentPath(p) {
+			if (typeof p === 'string' && p !== '') sentPaths.add(p)
+		}
+		const PROBE_OK_TTL = 60 * 1000        // 存在的：1 分钟内不重复问
+		const PROBE_MISS_TTL = 5 * 1000       // 失效的：5 秒后重验（可能是刚补回来的）
 		let statInFlight = false
-		let statSubscribers = new Set() // 失效集合变化时触发重渲染
+		const statSubscribers = new Set() // 失效集合变化时触发重渲染
 
 		/** 通知所有订阅者：失效集合变了。 */
 		function emitMissingChange() {
 			for (const fn of statSubscribers) { try { fn() } catch (err) { /* 忽略 */ } }
 		}
 		/**
-		 * 批量探测引用是否存在；只探测还没探测过的路径。
+		 * 批量探测引用是否存在。
 		 * @param {string[]} paths 绝对路径
 		 */
 		function probeMissingRefs(paths) {
 			if (statInFlight) return
+			const now = Date.now()
 			const fresh = []
 			for (const p of paths) {
 				if (typeof p !== 'string' || p === '') continue
-				if (probedRefs.has(p)) continue
-				probedRefs.add(p)
+				const last = probedAt.get(p)
+				if (last !== void 0) {
+					// 失效的要频繁重验，存在的可以久一点。
+					const ttl = missingRefs.has(p) ? PROBE_MISS_TTL : PROBE_OK_TTL
+					if (now - last < ttl) continue
+				}
+				probedAt.set(p, now)
 				fresh.push(p)
 			}
 			if (fresh.length === 0) return
@@ -120,7 +152,7 @@
 				for (const p of v.missing) {
 					if (!missingRefs.has(p)) { missingRefs.set(p, Date.now()); changed = true }
 				}
-				// 之前判失效但后来又出现了（用户放回去了）→ 撤销标记
+				// 之前判失效但后来又出现了（用户放回去了 / 重新上传了同名文件）→ 撤销标记
 				for (const p of (Array.isArray(v.present) ? v.present : [])) {
 					if (missingRefs.delete(p)) changed = true
 				}
@@ -128,6 +160,7 @@
 			}).catch((err) => { /* 探测失败就当全部存在，不打扰用户 */ })
 				.finally(() => { statInFlight = false })
 		}
+
 		function renderRefChip(raw, path) {
 			const name = refBasename(path)
 			const isFolder = raw.charAt(raw.length - 1) === '/' || path.charAt(path.length - 1) === '/'
@@ -230,7 +263,12 @@
 				cursor = tk.end
 			}
 			if (cursor < text.length) parts.push(react.createElement('span', { key: 't' + cursor }, text.slice(cursor)))
-			if (refPaths.length > 0) probeMissingRefs(refPaths)
+			if (refPaths.length > 0) {
+				// 登记"这条引用已经在聊天区出现过"——即它所属的消息确实发出去了。
+				// 08-icons.js 的延迟清扫据此判断能否回收副本。
+				for (const p of refPaths) markSentPath(p)
+				probeMissingRefs(refPaths)
+			}
 			return react.createElement(react.Fragment, null, parts)
 		}
 		// 聊天区文件附件块 → 官方文件卡（240×64，28px 类型图标 + 文件名 + 「扩展名 大小」）

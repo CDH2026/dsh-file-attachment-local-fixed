@@ -419,6 +419,50 @@
 			return { observer, timer }
 		}
 
+		// 待确认清扫的状态。用模块级变量而非 useRef，是为了让测试能直接驱动它
+		// （测试环境没有真实 React 生命周期，useRef 里的值不好取）。
+		// 草稿清空后：
+		//   先摘卡片、保留文件 → 记进 pendingSweep
+		//   CONFIRM_MS 后 → 只有**从未在聊天区出现过**的路径才回收
+		//
+		// 判据是 sentPaths（见 09-chat-render.js）：消息发出后才会被渲染，
+		// 渲染时才登记路径。手动删光 chip 不产生新消息，故这些路径不会出现在里面。
+		let pendingSweepState = null // { sid, entries:[], at:number }
+
+		// 草稿清空后，等待确认"是否真的发送"的时间窗（毫秒）。
+		// 期间卡片先消失、文件保留；到期后没进过聊天区的副本才回收。
+		const CONFIRM_MS = 3000
+
+		/**
+		 * 执行/检查延迟清扫。
+		 * @param {boolean} onlyWhenDue 为 true 时只在 CONFIRM_MS 到期后执行；
+		 *        为 false 时立即执行（测试用）。
+		 */
+		/**
+		 * 记下一批"草稿已清空但去向未定"的附件，交给 runPendingSweep 判定。
+		 *
+		 * 抽成独立函数是为了让测试能直接驱动（不必模拟整个 React 生命周期）。
+		 *
+		 * @param {string} sid 会话 id
+		 * @param {Array} entries 待判定的附件条目
+		 */
+		function queueSweep(sid, entries) {
+			if (!Array.isArray(entries) || entries.length === 0) return
+			pendingSweepState = { sid, entries, at: Date.now() }
+		}
+
+		function runPendingSweep(onlyWhenDue) {
+			const pend = pendingSweepState
+			if (pend === null) return
+			if (onlyWhenDue === true && (Date.now() - pend.at) < CONFIRM_MS) return
+			pendingSweepState = null
+			for (const e of pend.entries) {
+				// 这条路径已经在聊天区出现过 → 那条消息里引用了它，绝不能删。
+				if (sentPaths.has(e.path)) continue
+				try { requestRelease(e.path, 'draft-cleared-manual') } catch (err) { /* 忽略 */ }
+			}
+		}
+
 		function FaAttachments() {
 			const [, force] = react.useState(0)
 			react.useEffect(() => {
@@ -466,30 +510,27 @@
 					el.removeEventListener('scroll', updateEdges)
 				}
 			})
-			// 发送后清空 vs 用户手动删光：这两件事在快照上完全一样（occurrences 变空），
-			// 但语义相反 —— 前者文件已被那条消息引用（不能删），后者是孤儿（该删）。
+			// ---- 草稿清空后：区分「发送」与「手动全选删除」 ----
 			//
-			// **这里是本插件踩坑最多的地方，结论是：不要试图区分它们。**
+			// 两者在快照上完全一样（occurrences 变空）。前两轮用 phase 区分，
+			// 全部失败 —— 读 dsh 源码后确认：普通发送走 beginDetached，
+			// phase 直接就是 "plain"，**只有命令型消息（/xxx）才经过 submitting**。
+			// 所以 phase 里根本没有"普通发送中"这个状态。
 			//
-			// 调查结论（读 dsh composer 源码 + 审计日志实证）：
-			//   普通发送走 SubmitMachine 的 beginDetached 路径，它把 phase 直接设成
-			//   "plain" —— 只有命令型发送（/xxx）才会经过 submitting/adjudicating。
-			//   也就是说 phase 里**根本不存在**"普通发送中"这个状态，
-			//   任何依赖 phase 的判据都必然失败（0.18.0/0.18.1 两次都是这样翻车的）。
+			// 现在用的判据是**聊天区渲染过的引用集合**（chatSentRefs）：
+			// 发送成功后那条消息会被渲染，其中的 @路径 会被 chat 渲染器登记进来。
+			// 手动删光 chip 不会产生新消息，因此这些路径从未出现在聊天区。
 			//
-			//   而快照的字段只有 draftRev / phase / occurrences / queue，
-			//   没有任何"刚发送过"的标记可用。
+			//   草稿清空 → 摘卡片、保留文件，进入待确认
+			//   CONFIRM_MS 后再看：
+			//     路径出现在 chatSentRefs → 确实发出去了，文件保留
+			//     路径没出现过            → 手动删除，回收副本
 			//
-			// 所以采取**保守策略**：草稿清空时一律只摘卡片、保留文件。
-			// 代价是用户"手动全选删除 chip"会留下孤儿副本 —— 这是可接受的：
-			//   孤儿只占空间、可被后续清理，而误删会让用户发出去的文件变成死链，
-			//   甚至让刚上传成功的附件凭空消失。两害相权，宁可留孤儿。
-			//
-			// 真正的回收只发生在**用户明确表达"不要了"**的时刻：
-			//   - 点卡片上的 ×（releaseEntry）
-			//   - 换成文本卡片后点填入（text-card-inject）
-			//   - 宿主侧按 mtime 的定期清理（可后续加）
+			// 这个判据不依赖 dsh 内部状态机，只依赖"消息里到底有没有这条引用"，
+			// 语义上就是我们要问的问题本身。
+
 			const hadOcc = react.useRef(false)
+
 			react.useEffect(() => {
 				const tick = () => {
 					const snap = readShellSnapshot(bridge.shell)
@@ -497,17 +538,27 @@
 					const sid = bridge.sessionId
 					if (occ === null || sid === '') return
 					const has = occ.length > 0
+
+					// 到期的待确认清扫（只在时间到了才执行）
+					runPendingSweep(true)
+
 					if (has) {
 						hadOcc.current = true
-						// 草稿里还有 chip：正常的引用同步（只在确定丢引用时摘卡）
 						pruneAttached(sid, occ, true)
 						return
 					}
-					// 草稿清空：可能是发送，也可能是手动全选删除。
-					// **无法可靠区分 → 一律当成发送处理：摘卡片、保留文件。**
+					// 草稿清空：先摘卡片、保留文件，等确认。
 					if (hadOcc.current) {
 						hadOcc.current = false
+						const doomed = []
+						for (const e of attached.values()) {
+							if (e.sessionId !== sid) continue
+							doomed.push(e)
+						}
 						clearAttachedFor(sid)
+						if (doomed.length > 0) {
+							queueSweep(sid, doomed)
+						}
 					}
 				}
 				let unsubscribe = null
@@ -523,6 +574,7 @@
 					if (typeof unsubscribe === 'function') { try { unsubscribe() } catch (err) { /* 忽略 */ } }
 				}
 			}, [])
+
 
 
 			const sid = bridge.sessionId
