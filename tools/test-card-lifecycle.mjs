@@ -407,6 +407,39 @@ await check('草稿被清空（发送）时不按引用消失回收文件', asyn
   })
 })
 
+await check('手动删光所有 chip（非发送）→ 孤儿文件必须回收', async () => {
+  await withFresh(async (probe, log) => {
+    probe.bridge.shell = makeShell('')
+    probe.bridge.sessionId = 's1'
+    const p = 'C:/ws/.dsh-file-attachment/2026-12-05/orphan.md'
+    probe.attachFile({ id: 'f1', name: 'orphan.md', path: p, isImage: false, url: null, size: 10, sessionId: 's1' })
+    // 先让它在草稿里被看见
+    probe.pruneAttached('s1', [{ clipboardText: '@' + p, offset: 0, length: 3 }], false)
+    assert.equal(probe.attached.size, 1)
+    // 用户全选退格把 chip 都删了 —— 这**不是**发送，sending=false
+    for (let i = 0; i < 3; i += 1) probe.pruneAttached('s1', [], false)
+    assert.equal(probe.attached.size, 0, '手动删光 chip 后卡片应移除')
+    await new Promise((r) => setTimeout(r, 20))
+    assert.ok(log.some((c) => c.url === '/dsh-file-attachment/release'),
+      '手动删光不是发送，孤儿副本必须回收（这正是附件池残留的成因）')
+  })
+})
+
+await check('真发送（sending=true）时 occ 为空不回收文件', async () => {
+  await withFresh(async (probe, log) => {
+    probe.bridge.shell = makeShell('')
+    probe.bridge.sessionId = 's1'
+    const p = 'C:/ws/.dsh-file-attachment/2026-12-05/sent2.md'
+    probe.attachFile({ id: 'f1', name: 'sent2.md', path: p, isImage: false, url: null, size: 10, sessionId: 's1' })
+    probe.pruneAttached('s1', [{ clipboardText: '@' + p, offset: 0, length: 3 }], false)
+    // 发送：occ 变空且 sending=true
+    for (let i = 0; i < 3; i += 1) probe.pruneAttached('s1', [], true)
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(log.filter((c) => c.url === '/dsh-file-attachment/release').length, 0,
+      '发送后文件已被消息引用，绝不能回收')
+  })
+})
+
 await check('用户手工删 chip（草稿里还有别的 chip）才回收', async () => {
   await withFresh(async (probe, log) => {
     probe.bridge.shell = makeShell('')

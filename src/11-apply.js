@@ -91,6 +91,12 @@
 					{ name: 'shell.overlay', id: 'dsh-file-attachment-lightbox', order: 200 },
 					FaLightbox
 				))
+				// 拖放遮罩：官方 DropOverlay 被插件拦截后用户没有任何视觉反馈，
+				// 这里补一个文案与真实能力一致的遮罩（order 150，在 toast 之上、lightbox 之下）。
+				slots.inject('shell.overlay', () => slots.register(
+					{ name: 'shell.overlay', id: 'dsh-file-attachment-dropmask', order: 150 },
+					FaDropMask
+				))
 				// 设置左侧独立菜单：settings.section（label 显示在左侧菜单，内容区渲染表单）
 				slots.inject('settings.section', () => [
 					slots.register({
@@ -118,13 +124,15 @@
 			ctx.effect(() => {
 				document.addEventListener('dragenter', onDragEnterCap, true)
 				document.addEventListener('dragover', onDragOverCap, true)
+				document.addEventListener('dragleave', onDragLeaveCap, true)
 				document.addEventListener('drop', onDrop, true)
 				document.addEventListener('paste', onPaste, true)
 				return () => {
 					document.removeEventListener('dragenter', onDragEnterCap, true)
 					document.removeEventListener('dragover', onDragOverCap, true)
+					document.removeEventListener('dragleave', onDragLeaveCap, true)
 					document.removeEventListener('drop', onDrop, true)
 					document.removeEventListener('paste', onPaste, true)
 				}
-			}, 'dsh-file-attachment: document dragenter/dragover/drop/paste listeners')
+			}, 'dsh-file-attachment: document dragenter/dragover/dragleave/drop/paste listeners')
 		}

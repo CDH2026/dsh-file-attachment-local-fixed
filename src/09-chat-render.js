@@ -76,16 +76,74 @@
 			const sep = Math.max(str.lastIndexOf('/'), str.lastIndexOf('\\'))
 			return sep >= 0 && sep < str.length - 1 ? str.slice(sep + 1) : str
 		}
+		// ---- 引用失效标记（F） ----
+		//
+		// 零拷贝引用的是用户自己的原文件；那个文件被移动、改名或删除后，
+		// 聊天记录里的 @路径 仍然存在但打不开。以前完全没有提示，用户点开
+		// （或模型 read 失败）才发现。
+		//
+		// 做法：把渲染过的引用路径收集起来，批量问宿主「还在不在」，
+		// 不存在的路径记进 missingRefs，下次渲染时把 chip 标灰 + 加删除线 + 改 title。
+		// 只在路径集合变化时重新探测，避免每条消息都发请求。
+		const missingRefs = new Map() // path -> 首次发现失效的时间戳
+		const probedRefs = new Set()  // 已探测过的路径（含存在的），避免重复请求
+		let statInFlight = false
+		let statSubscribers = new Set() // 失效集合变化时触发重渲染
+
+		/** 通知所有订阅者：失效集合变了。 */
+		function emitMissingChange() {
+			for (const fn of statSubscribers) { try { fn() } catch (err) { /* 忽略 */ } }
+		}
+		/**
+		 * 批量探测引用是否存在；只探测还没探测过的路径。
+		 * @param {string[]} paths 绝对路径
+		 */
+		function probeMissingRefs(paths) {
+			if (statInFlight) return
+			const fresh = []
+			for (const p of paths) {
+				if (typeof p !== 'string' || p === '') continue
+				if (probedRefs.has(p)) continue
+				probedRefs.add(p)
+				fresh.push(p)
+			}
+			if (fresh.length === 0) return
+			statInFlight = true
+			void fetch('/dsh-file-attachment/stat', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ paths: fresh.slice(0, 500) }),
+			}).then((r) => r.json()).then((env) => {
+				const v = env && env.ok === true ? env.value : null
+				if (v === null || !Array.isArray(v.missing)) return
+				let changed = false
+				for (const p of v.missing) {
+					if (!missingRefs.has(p)) { missingRefs.set(p, Date.now()); changed = true }
+				}
+				// 之前判失效但后来又出现了（用户放回去了）→ 撤销标记
+				for (const p of (Array.isArray(v.present) ? v.present : [])) {
+					if (missingRefs.delete(p)) changed = true
+				}
+				if (changed) emitMissingChange()
+			}).catch((err) => { /* 探测失败就当全部存在，不打扰用户 */ })
+				.finally(() => { statInFlight = false })
+		}
 		function renderRefChip(raw, path) {
 			const name = refBasename(path)
 			const isFolder = raw.charAt(raw.length - 1) === '/' || path.charAt(path.length - 1) === '/'
+			const missing = !isFolder && missingRefs.has(path)
 			return react.createElement('span', {
-				title: raw,
+				title: missing ? raw + '\n（文件已不存在）' : raw,
 				// 长文件名不撑破气泡：限制最大宽度并省略中间，hover 时 title 显示完整路径。
 				style: {
 					display: 'inline-flex', alignItems: 'center', verticalAlign: 'baseline',
 					maxWidth: '240px', margin: '0 2px',
-					color: 'var(--dsw-alias-state-business-primary)', fontWeight: 500,
+					// 失效引用标灰 + 删除线：一眼看出这条链接已经断了，
+					// 而不是等点开/模型读取失败才发现。
+					color: missing ? 'var(--dsw-alias-label-tertiary, #8a8f98)' : 'var(--dsw-alias-state-business-primary)',
+					textDecoration: missing ? 'line-through' : 'none',
+					fontWeight: missing ? 400 : 500,
+					opacity: missing ? 0.75 : 1,
 				},
 			},
 				react.createElement('span', { style: { display: 'inline-block', width: '1em', height: '1em', marginRight: '4px', flex: 'none', verticalAlign: '-0.125em', color: 'inherit' } },
@@ -93,6 +151,9 @@
 				react.createElement('span', {
 					style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
 				}, name + (isFolder ? '/' : '')),
+				missing ? react.createElement('span', {
+					style: { marginLeft: '4px', fontSize: '11px', flex: 'none', fontStyle: 'italic' },
+				}, '已失效') : null,
 			)
 		}
 		// 图片放大预览（Lightbox）：模块级状态，FaUserMessage 缩略图点击打开，FaLightbox 渲染
@@ -154,13 +215,22 @@
 			if (tokens.length === 0) return react.createElement('span', null, text)
 			const parts = []
 			let cursor = 0
+			// 收集本段里出现的引用路径，交给失效探测（内部会去重 + 只探新路径）。
+			const refPaths = []
 			for (const tk of tokens) {
 				if (tk.start > cursor) parts.push(react.createElement('span', { key: 't' + cursor }, text.slice(cursor, tk.start)))
-				if (isImagePath(tk.path)) parts.push(react.createElement('span', { key: 'i' + tk.start }, renderImageThumb(tk.path, tk.raw)))
-				else parts.push(react.createElement('span', { key: 'r' + tk.start }, renderRefChip(tk.raw, tk.path)))
+				if (isImagePath(tk.path)) {
+					refPaths.push(tk.path)
+					parts.push(react.createElement('span', { key: 'i' + tk.start }, renderImageThumb(tk.path, tk.raw)))
+				} else {
+					// 图片也参与失效探测：缩略图加载失败时同样难看，先统一收集。
+					refPaths.push(tk.path)
+					parts.push(react.createElement('span', { key: 'r' + tk.start }, renderRefChip(tk.raw, tk.path)))
+				}
 				cursor = tk.end
 			}
 			if (cursor < text.length) parts.push(react.createElement('span', { key: 't' + cursor }, text.slice(cursor)))
+			if (refPaths.length > 0) probeMissingRefs(refPaths)
 			return react.createElement(react.Fragment, null, parts)
 		}
 		// 聊天区文件附件块 → 官方文件卡（240×64，28px 类型图标 + 文件名 + 「扩展名 大小」）
@@ -183,11 +253,13 @@
 		// 聊天区用户消息渲染器：气泡 + @图片缩略图预览 / @文件 chip；附件块尽力渲染
 		function FaUserMessage(props) {
 			// 主题异步到达后重渲染一次，保证历史消息里的图标能补上。
+			// 引用失效探测结果返回后也用它触发重渲染（chip 才会变成灰色删除线）。
 			const [, faThemeTick] = react.useState(0)
 			react.useEffect(() => {
 				const fn = () => faThemeTick(n => n + 1)
 				faThemeSubs.add(fn)
-				return () => { faThemeSubs.delete(fn) }
+				statSubscribers.add(fn)
+				return () => { faThemeSubs.delete(fn); statSubscribers.delete(fn) }
 			}, [])
 			const node = props && props.node
 			const data = node ? node.data : null

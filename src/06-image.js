@@ -205,13 +205,80 @@
 			try { window.dispatchEvent(new Event('dragend')) } catch (err) { /* 尽力而为 */ }
 		}
 
+		// ---- 拖放遮罩（C）----
+		//
+		// 背景：插件在 capture 阶段拦截了官方 DropOverlay（它的文案是「文件或图片拖动
+		// 到此处即可添加」，对现在的拖入文件夹/任意类型能力来说既不准确也说不全），
+		// 拦截后官方提示不再出现，用户拖到界面上没有任何视觉反馈。
+		//
+		// 这里自建一个遮罩：只在"正在拖文件经过窗口"时显示，文案覆盖当前真实能力。
+		// 用 shell.overlay 槽渲染成 fixed 层，pointer-events:none，不影响投放本身。
+		let dragActive = 0 // dragenter/leave 计数：进入子元素也会触发 leave，必须计数抵消
+		let dragMaskSub = null
+		/**
+		 * 更新遮罩可见性。
+		 * @param {boolean} on 是否显示
+		 */
+		function setDragMask(on) {
+			if (dragMaskSub !== null) { try { dragMaskSub(on) } catch (err) { /* 忽略 */ } }
+		}
+		/** shell.overlay 槽：拖放遮罩。 */
+		function FaDropMask() {
+			const state = react.useState(false)
+			const visible = state[0]
+			const setVisible = state[1]
+			react.useEffect(() => {
+				dragMaskSub = setVisible
+				return () => { if (dragMaskSub === setVisible) dragMaskSub = null }
+			})
+			if (!visible) return null
+			return react.createElement('div', {
+				style: {
+					position: 'fixed', inset: '0', zIndex: 1900,
+					// 关键：不拦截指针事件，否则遮罩自己会挡住 drop 目标。
+					pointerEvents: 'none',
+					background: 'rgba(15, 17, 21, 0.55)',
+					backdropFilter: 'blur(2px)',
+					display: 'flex', alignItems: 'center', justifyContent: 'center',
+					transition: 'opacity 0.15s ease-out',
+				},
+			}, react.createElement('div', {
+				style: {
+					border: '2px dashed rgba(255,255,255,0.5)',
+					borderRadius: '16px',
+					padding: '28px 40px',
+					background: 'rgba(20, 24, 35, 0.86)',
+					color: '#f2f4f8',
+					fontSize: '15px',
+					lineHeight: 1.7,
+					textAlign: 'center',
+					maxWidth: 'min(520px, calc(100vw - 64px))',
+					boxShadow: '0 10px 40px rgba(0,0,0,0.35)',
+				},
+			},
+				react.createElement('div', { style: { fontSize: '17px', fontWeight: 600, marginBottom: '8px' } }, '松手即可添加'),
+				react.createElement('div', { style: { opacity: 0.85, fontSize: '13px' } },
+					'文件、图片、粘贴文本都可以 · 拖入文件夹会递归展开里面的所有文件'),
+			))
+		}
+
 		// capture 阶段拦截 dragenter：应用自身 DropOverlay 文案固定为「拖入图片…」，
-		// 拖入任何文件都会误提示；这里阻止应用注册的 dragenter 监听执行。
+		// 拖入任何文件都会误提示；这里阻止应用注册的 dragenter 监听执行，
+		// 改由插件自己的 FaDropMask 显示（文案与真实能力一致）。
 		function onDragEnterCap(e) {
 			const dt = e.dataTransfer
 			if (dt === null || dt === undefined || !hasFiles(dt)) return
 			e.preventDefault()
 			e.stopImmediatePropagation()
+			// 计数抵消：dragenter 会为每个子元素冒泡触发一次，dragleave 会对应减少。
+			dragActive += 1
+			setDragMask(true)
+		}
+
+		/** 拖出窗口或被投下时收起遮罩。 */
+		function endDragMask() {
+			dragActive = 0
+			setDragMask(false)
 		}
 
 		// capture 阶段接管 dragover：浏览器只有在 dragover 里 preventDefault 才允许投放，
@@ -225,6 +292,14 @@
 			// 有输入桥才接受投放；hero/空白态或无 shell 时显示不可投放
 			const canAccept = bridge.shell !== null && typeof bridge.shell.insertReference === 'function'
 			try { dt.dropEffect = canAccept ? 'copy' : 'none' } catch (err) { /* 只读 DataTransfer 时忽略 */ }
+		}
+
+		/** capture 阶段 dragleave：计数归零才真正离开窗口。 */
+		function onDragLeaveCap(e) {
+			const dt = e.dataTransfer
+			if (dt === null || dt === undefined || !hasFiles(dt)) return
+			dragActive -= 1
+			if (dragActive <= 0) endDragMask()
 		}
 
 		// ---- 文件夹拖入：递归展开为文件列表 ----
@@ -552,6 +627,8 @@
 
 		// document 级 drop（capture）：保证先于图片路径的 document 级 bubble 监听器执行
 		function onDrop(e) {
+			// 投下即收起遮罩（无论后续是否成功处理）。
+			endDragMask()
 			const dt = e.dataTransfer
 			if (!dt || !hasFiles(dt)) return
 			const files = Array.prototype.slice.call(dt.files)

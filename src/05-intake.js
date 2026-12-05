@@ -120,11 +120,19 @@
 		// 草稿侧删除同步：occ 为当前草稿的 chip 投影；某卡片路径已无对应 @引用 chip 时移除该卡片。
 		// 只比对 clipboardText（chip 投影为 @路径 / @"路径"），避免误删仍在草稿中的条目。
 		//
-		// 前提：**所有附件（含粘贴文本）都会插 @引用**，所以这里不再区分条目类型。
-		// 回收条件里有一个 `occ.length > 0` 的硬前提：草稿里还有别的 chip，
-		// 说明这是一次「删掉其中某个引用」的手工操作，而不是发送导致的整体清空。
-		// occ 为空时一律不回收——那可能刚刚发出去一条消息，见 clearAttachedFor 的说明。
-		function pruneAttached(sid, occ) {
+		// 前提：**所有附件（含粘贴文本）都会插 @引用**，所以这里不区分条目类型。
+		//
+		// `occ.length === 0` 的处理是本函数最容易写错的地方，见 HANDOFF §6.1：
+		// 「草稿里一个 chip 都没有」有两种完全不同的原因，必须区分：
+		//   a) 刚刚**发送**了一条消息 → 文件已被那条消息引用，**不能删**
+		//   b) 用户手动把 chip 全删光（或全选退格）→ 文件没有任何引用了，**应该删**
+		// 早期实现一律按 (a) 处理，于是 (b) 会留下永久孤儿文件（附件池残留）。
+		// 现在由调用方把"是否处于发送流程"作为 sending 传进来判定。
+		//
+		// @param {string} sid 会话 id
+		// @param {Array} occ 草稿 occurrences
+		// @param {boolean} sending 本会话是否处于发送流程（submitting/adjudicating）
+		function pruneAttached(sid, occ, sending) {
 			const live = new Set()
 			for (let i = 0; i < occ.length; i++) {
 				const o = occ[i]
@@ -151,10 +159,9 @@
 				changed = true
 			}
 			if (changed) emitAttached()
-			// 只有「草稿里还有其它 chip」时，才把被删引用的副本当成用户主动放弃而回收。
-			// occ 为空说明很可能是发送清空，此时回收会删掉刚发出消息所引用的文件
-			// （发送路径由 clearAttachedFor 处理，它只摘卡片不删文件）。
-			if (occ.length === 0) return
+			// occ 为空且正在发送 → 文件已被消息引用，保留。
+			// occ 为空但不是发送（用户手动删光）→ 落到下面的回收，清理孤儿副本。
+			if (occ.length === 0 && sending === true) return
 			for (const e of doomed) {
 				try { requestRelease(e.path, 'pruneAttached:chip-removed') } catch (err) { /* 忽略：回收失败不影响清理 */ }
 			}

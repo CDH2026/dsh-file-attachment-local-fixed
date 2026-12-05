@@ -227,23 +227,57 @@
 					el.removeEventListener('scroll', updateEdges)
 				}
 			})
-			// 发送后清空 + 草稿侧删除同步：两者都靠轮询输入机快照判定
-			//   1) occurrences 由有→无 = 已发送 → 清空本会话全部卡片
-			//   2) occurrences 里已不含某路径 = 用户在输入框删了该 chip → 只移除对应卡片
+			// 发送后清空 + 草稿侧删除同步。
+			//
+			// 判定来源是输入机快照，两条规则：
+			//   1) occurrences 由有→无 **且处于发送流程** = 已发送 → 只摘卡片（文件保留）
+			//   2) occurrences 里已不含某路径 = 用户在输入框删了该 chip → 摘卡片 + 回收副本
+			//
+			// 为什么必须看 phase：光看「occ 变空」无法区分"发送"和"手动删光 chip"。
+			// 前者文件已被消息引用不能删，后者文件成了孤儿必须删。早期实现一律当发送，
+			// 于是把 chip 全删掉后工作区留下了永久孤儿（用户看到"附件池残留"）。
+			//
+			// 采集方式：优先订阅 shell.state 快照（事件驱动，不会漏掉发送瞬间），
+			// 订阅不可用时退回 400ms 轮询。两者共用同一个 tick。
 			const hadOcc = react.useRef(false)
+			const lastPhase = react.useRef('plain')
 			react.useEffect(() => {
-				const timer = setInterval(() => {
+				const tick = () => {
 					const snap = readShellSnapshot(bridge.shell)
 					const occ = snap && Array.isArray(snap.occurrences) ? snap.occurrences : null
 					const sid = bridge.sessionId
 					if (occ === null || sid === '') return
+					const phase = snap && typeof snap.phase === 'string' ? snap.phase : 'plain'
+					// 发送流程：点击发送之后、草稿被清空之前，phase 会经过这两个值。
+					// 记住"刚刚发过送"，因为清空发生时 phase 可能已经回落到 plain。
+					if (phase === 'submitting' || phase === 'adjudicating') lastPhase.current = phase
+					const sending = phase === 'submitting' || phase === 'adjudicating' || lastPhase.current === 'submitting'
 					const has = occ.length > 0
-					if (has) hadOcc.current = true
-					else if (hadOcc.current && sid) { hadOcc.current = false; clearAttachedFor(sid); return }
-					// 2) 精确同步：草稿中已无该路径的 @引用 → 卡片移除
-					if (has) pruneAttached(sid, occ)
-				}, 400)
-				return () => clearInterval(timer)
+					if (has) { hadOcc.current = true; lastPhase.current = 'plain' }
+					else if (hadOcc.current) {
+						hadOcc.current = false
+						if (sending) {
+							// 真发送：文件已被那条消息引用，只摘卡片。
+							lastPhase.current = 'plain'
+							clearAttachedFor(sid)
+							return
+						}
+						// 非发送的 occ 清空 = 用户手动删光 chip → 走下面的回收。
+					}
+					pruneAttached(sid, occ, sending)
+				}
+				let unsubscribe = null
+				try {
+					const st = bridge.shell === null ? null : bridge.shell.state
+					if (st !== null && st !== void 0 && typeof st.subscribe === 'function') {
+						unsubscribe = st.subscribe(tick)
+					}
+				} catch (err) { unsubscribe = null }
+				const timer = setInterval(tick, 400)
+				return () => {
+					clearInterval(timer)
+					if (typeof unsubscribe === 'function') { try { unsubscribe() } catch (err) { /* 忽略 */ } }
+				}
 			}, [])
 			const sid = bridge.sessionId
 			const entries = Array.from(attached.values()).filter(e => {
