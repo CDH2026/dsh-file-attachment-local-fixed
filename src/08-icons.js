@@ -255,14 +255,27 @@
 		 * 判断一个按钮是不是发送/停止键。
 		 * 靠 aria-label 文案匹配（多语言都覆盖），不依赖 dsh 内部的 CSS 类名。
 		 *
+		 * 注意：**本函数不能用于判断"是否已处于上传态"**。
+		 * 曾经的实现把 aria-label 改成「正在上传」再靠它回判，结果
+		 * 下一轮扫描认不出这个按钮 → 永远走不到还原分支 → 一直转圈。
+		 * 上传态一律看 data-dfa-uploading 属性（见 isPatchedSendButton）。
+		 *
 		 * @param {object} btn 按钮元素
 		 * @returns {boolean}
 		 */
 		function isSendLikeButton(btn) {
+			// 已被本插件接管过、且记录了原始 label 的按钮，直接认。
+			if (btn.getAttribute('data-dfa-uploading') === '1') return true
 			const label = String(btn.getAttribute('aria-label') || '')
 			if (label === '') return false
 			return /发送|停止|send|stop/i.test(label)
 		}
+
+		/** 该按钮是否正被本插件置为上传态。 */
+		function isPatchedSendButton(btn) {
+			return btn.getAttribute('data-dfa-uploading') === '1'
+		}
+
 
 		/** 生成一段弧线转圈 SVG（白色描边，与按钮前景一致）。 */
 		function sendSpinnerSvg() {
@@ -298,51 +311,94 @@
 			return svg
 		}
 
+		// 上传态最长保持时间：超时强制还原，防止任何漏还原把发送键永久锁死。
+		// 发送控件必须"宁可早还原，也不可一直禁用"——用户发不出消息比误发严重得多。
+		const SEND_UPLOAD_MAX_MS = 120000
+
+		/**
+		 * 把一个发送按钮置为上传态。
+		 * 记录足够的快照以便完整还原（含 aria-label 与 title）。
+		 *
+		 * @param {object} btn 按钮元素
+		 */
+		function applyUploadingToSendButton(btn) {
+			const prev = sendBtnPatched.get(btn)
+			if (prev !== void 0) return
+			sendBtnPatched.set(btn, {
+				html: btn.innerHTML,
+				background: btn.style.background,
+				opacity: btn.style.opacity,
+				pointerEvents: btn.style.pointerEvents,
+				ariaLabel: btn.getAttribute('aria-label'),
+				startedAt: Date.now(),
+			})
+			// 淡蓝底：与蓝色 chip 同色系，一眼看出"在忙"
+			btn.style.background = 'color-mix(in srgb, var(--dsw-alias-state-business-primary, #4d6bfe) 55%, transparent)'
+			btn.style.opacity = '1'
+			// 关键：禁掉点击，防止误发半成品
+			btn.style.pointerEvents = 'none'
+			// 标记用独立属性，**不改 aria-label**：改掉它会让下一轮扫描
+			// 认不出这是发送键，永远走不到还原分支。
+			btn.setAttribute('data-dfa-uploading', '1')
+			btn.innerHTML = ''
+			btn.appendChild(sendSpinnerSvg())
+		}
+
+		/**
+		 * 把发送按钮还原成上传前的样子。
+		 * @param {object} btn 按钮元素
+		 */
+		function restoreSendButton(btn) {
+			const prev = sendBtnPatched.get(btn)
+			if (prev === void 0) {
+				// 没有快照（例如插件热重载前留下的残态）：至少要解除禁用
+				btn.removeAttribute('data-dfa-uploading')
+				btn.style.pointerEvents = ''
+				return
+			}
+			try { btn.innerHTML = prev.html } catch (err) { /* 忽略 */ }
+			btn.style.background = prev.background
+			btn.style.opacity = prev.opacity
+			btn.style.pointerEvents = prev.pointerEvents
+			if (typeof prev.ariaLabel === 'string' && prev.ariaLabel !== '') btn.setAttribute('aria-label', prev.ariaLabel)
+			btn.removeAttribute('data-dfa-uploading')
+			sendBtnPatched.delete(btn)
+		}
+
 		/**
 		 * 按当前上传状态刷新发送按钮外观。
-		 * 有附件在上传 → 转圈 + 淡蓝半透明 + 禁用点击；全部就绪 → 还原。
+		 *
+		 * 安全约束（发送控件，必须保守）：
+		 *  1. 只要还有上传在跑，就保持上传态；
+		 *  2. 没有任何上传（countUploading()===0）时**必须还原**，不做二次判断；
+		 *  3. 上传态超过 SEND_UPLOAD_MAX_MS 强制还原——宁可让用户发出半成品，
+		 *     也不能让他彻底发不出消息；
+		 *  4. 只加强制兜底：visibilitychange / 定时 都会走这里。
 		 */
 		function syncSendButton() {
 			if (typeof document === 'undefined') return
 			const busy = countUploading() > 0
 			let cards = []
 			try { cards = Array.from(document.querySelectorAll('[data-composer-card]')) } catch (err) { cards = [] }
+			const now = Date.now()
 			for (const card of cards) {
 				let btns = []
 				try { btns = Array.from(card.querySelectorAll('button[aria-label]')) } catch (err) { btns = [] }
 				for (const btn of btns) {
-					if (!isSendLikeButton(btn)) continue
+					const patched = isPatchedSendButton(btn)
+					if (!patched && !isSendLikeButton(btn)) continue
 					const prev = sendBtnPatched.get(btn)
-					if (busy) {
-						if (prev !== void 0) continue // 已处于上传态
-						// 记录原始状态，退出上传后要还原
-						sendBtnPatched.set(btn, {
-							html: btn.innerHTML,
-							background: btn.style.background,
-							opacity: btn.style.opacity,
-							pointerEvents: btn.style.pointerEvents,
-						})
-						// 淡蓝底 + 半透明：与蓝色 chip 同一色系，用户一眼看出"在忙"
-						btn.style.background = 'color-mix(in srgb, var(--dsw-alias-state-business-primary, #4d6bfe) 55%, transparent)'
-						btn.style.opacity = '1'
-						// 关键：禁掉点击，防止误发送半成品
-						btn.style.pointerEvents = 'none'
-						btn.setAttribute('data-dfa-uploading', '1')
-						btn.setAttribute('aria-label', '正在上传，请稍候')
-						btn.innerHTML = ''
-						btn.appendChild(sendSpinnerSvg())
-					} else if (prev !== void 0) {
-						// 上传结束：还原
-						try { btn.innerHTML = prev.html } catch (err) { /* 忽略 */ }
-						btn.style.background = prev.background
-						btn.style.opacity = prev.opacity
-						btn.style.pointerEvents = prev.pointerEvents
-						btn.removeAttribute('data-dfa-uploading')
-						sendBtnPatched.delete(btn)
+					// 超时强制还原：任何情况下都不允许永久转圈
+					const expired = prev !== void 0 && (now - prev.startedAt) > SEND_UPLOAD_MAX_MS
+					if (busy && !expired) {
+						applyUploadingToSendButton(btn)
+					} else if (patched || prev !== void 0) {
+						restoreSendButton(btn)
 					}
 				}
 			}
 		}
+
 
 		/**
 		 * 安装发送按钮状态同步。

@@ -672,6 +672,36 @@
 			void handleFilesEvent(e, files, dt.items, 'drop')
 		}
 
+		/**
+		 * capture 阶段拦截"上传中按回车发送"。
+		 *
+		 * 为什么需要单独拦键盘：给发送按钮加 pointer-events:none 只挡住鼠标，
+		 * 回车走的是输入机的键盘提交，完全不经过那个按钮。用户实测"按钮在转圈
+		 * 但回车照样发出去"就是这个原因。
+		 *
+		 * 只拦 Enter / NumpadEnter 且**不带修饰键**（Shift+Enter 是换行，
+		 * Ctrl/Cmd+Enter 等组合留给用户自己决定，不干预）。
+		 * 且只在 composer 输入区里生效，不影响页面其它地方的输入。
+		 *
+		 * @param {KeyboardEvent} e
+		 */
+		function onKeyDownCap(e) {
+			if (e === null || e === void 0) return
+			if (e.key !== 'Enter' && e.key !== 'NumpadEnter') return
+			if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+			if (e.isComposing === true) return // 中文输入法选词时的回车不是提交
+			if (countUploading() === 0) return
+			// 只在 composer 卡片内的输入目标上拦截
+			const t = e.target
+			if (t === null || t === void 0 || typeof t.closest !== 'function') return
+			let inComposer = null
+			try { inComposer = t.closest('[data-composer-card]') } catch (err) { inComposer = null }
+			if (inComposer === null) return
+			e.preventDefault()
+			e.stopImmediatePropagation()
+			announce('还有附件在上传，请稍候再发送')
+		}
+
 		// document 级 paste（capture）：仅当粘贴目标就是 composer 输入表面时接管文件；
 		// 纯文本（含目录路径字符串）完全原生，不改写。
 		function onPaste(e) {

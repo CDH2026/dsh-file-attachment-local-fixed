@@ -140,12 +140,15 @@
 				document.addEventListener('dragleave', onDragLeaveCap, true)
 				document.addEventListener('drop', onDrop, true)
 				document.addEventListener('paste', onPaste, true)
+				// 上传中拦回车发送：pointer-events:none 只挡鼠标，挡不住键盘提交。
+				document.addEventListener('keydown', onKeyDownCap, true)
 				return () => {
 					document.removeEventListener('dragenter', onDragEnterCap, true)
 					document.removeEventListener('dragover', onDragOverCap, true)
 					document.removeEventListener('dragleave', onDragLeaveCap, true)
 					document.removeEventListener('drop', onDrop, true)
 					document.removeEventListener('paste', onPaste, true)
+					document.removeEventListener('keydown', onKeyDownCap, true)
 				}
-			}, 'dsh-file-attachment: document dragenter/dragover/dragleave/drop/paste listeners')
+			}, 'dsh-file-attachment: document dragenter/dragover/dragleave/drop/paste/keydown listeners')
 		}
