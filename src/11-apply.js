@@ -119,28 +119,28 @@
 					}
 				}
 			}, 'dsh-file-attachment: native attach hijack')
-			// ---- 已停用：发送控件接管（上传中把发送键换成转圈）----
+			// 上传中把发送键换成"弧线转圈 + 淡蓝底"，防止误发半成品。
 			//
-			// 停用原因（2026-12-05）：接管发送控件给排查带来了额外变量 ——
-			// 上传/发送出问题时，无法第一眼分清是插件改坏了控件还是自身逻辑问题
-			// （0.17.0 就出过"一直转圈"和"转圈但回车仍能发"两起）。
-			// 防护改为非侵入式：上传中按回车由 onKeyDownCap 拦截并提示，
-			// 不碰任何 dsh 自己的 DOM 与样式。
+			// 曾经因为"排查困难"停用过一个版本，现在重新启用，因为这层接管已经做了
+			// 三条硬约束（都是前两轮事故换来的）：
+			//   1. **不改 aria-label**，只加 data-dfa-uploading 属性 ——
+			//      改 label 会让下一轮扫描认不出按钮，永远走不到还原分支（一直转圈）
+			//   2. **超时强制还原**（SEND_UPLOAD_MAX_MS）—— 宁可早还原，不可永久禁用
+			//   3. **countUploading()===0 无条件还原**，不做二次判断
 			//
-			// 恢复方式：解开下面注释即可（syncSendButton / installSendButtonSync
-			// 仍保留在 08-icons.js，未删除）。
-			//
-			// ctx.effect(() => {
-			// 	const h = installSendButtonSync()
-			// 	return () => {
-			// 		if (h !== null && h !== void 0) {
-			// 			try { h.observer.disconnect() } catch (err) { /* 忽略 */ }
-			// 			try { clearInterval(h.timer) } catch (err) { /* 忽略 */ }
-			// 		}
-			// 		attachedListeners.delete(syncSendButton)
-			// 		syncSendButton()
-			// 	}
-			// }, 'dsh-file-attachment: send button upload state')
+			// 另外键盘路径（回车发送）仍由 onKeyDownCap 独立拦截，不依赖这层样式接管。
+			ctx.effect(() => {
+				const h = installSendButtonSync()
+				return () => {
+					if (h !== null && h !== void 0) {
+						try { h.observer.disconnect() } catch (err) { /* 忽略 */ }
+						try { clearInterval(h.timer) } catch (err) { /* 忽略 */ }
+					}
+					attachedListeners.delete(syncSendButton)
+					// 卸载时还原可能还处于上传态的按钮，别把转圈留在界面上
+					syncSendButton()
+				}
+			}, 'dsh-file-attachment: send button upload state')
 			// document 级 capture 监听：dragenter/dragover/drop/paste 都先于既有 bubble 监听器；随 Fiber 停止
 			// dragover 必须注册：只有在其回调里 preventDefault，浏览器才允许投放并派发 drop。
 			ctx.effect(() => {

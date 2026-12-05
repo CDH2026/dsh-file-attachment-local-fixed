@@ -252,24 +252,33 @@
 		const sendBtnPatched = new WeakMap() // button -> 原始 HTML/样式快照
 
 		/**
-		 * 判断一个按钮是不是发送/停止键。
-		 * 靠 aria-label 文案匹配（多语言都覆盖），不依赖 dsh 内部的 CSS 类名。
+		 * 判断一个按钮是不是 composer 的主提交键（发送/停止）。
 		 *
-		 * 注意：**本函数不能用于判断"是否已处于上传态"**。
-		 * 曾经的实现把 aria-label 改成「正在上传」再靠它回判，结果
-		 * 下一轮扫描认不出这个按钮 → 永远走不到还原分支 → 一直转圈。
-		 * 上传态一律看 data-dfa-uploading 属性（见 isPatchedSendButton）。
+		 * dsh 的 primaryLabel 有 5 种可能，靠 aria-label 文案匹配要覆盖全：
+		 *   发送消息 / Send message
+		 *   排队发送 / Queue message
+		 *   插话发送 / Steer message
+		 *   停止生成 / Stop generating     ← 这个是"停止"，不是发送，必须排除
+		 *
+		 * 只匹配"发送/send"会漏掉英文的 Queue message 与 Steer message；
+		 * 只匹配 send|stop 又会把停止键也算进来。因此按语义分两组：
+		 *   发送组：发送 | send | queue | steer
+		 *   排除组：停止 | stop
 		 *
 		 * @param {object} btn 按钮元素
 		 * @returns {boolean}
 		 */
 		function isSendLikeButton(btn) {
-			// 已被本插件接管过、且记录了原始 label 的按钮，直接认。
+			// 已被本插件接管过 → 一定是我们认定的那个按钮，直接认。
+			// （不能靠 aria-label 回判：接管期间 label 会变，见下面的说明。）
 			if (btn.getAttribute('data-dfa-uploading') === '1') return true
 			const label = String(btn.getAttribute('aria-label') || '')
 			if (label === '') return false
-			return /发送|停止|send|stop/i.test(label)
+			// 停止键不参与（上传中也不该把它改成转圈，那是另一套交互）
+			if (/停止|stop/i.test(label)) return false
+			return /发送|send|queue|steer|排队|插话/i.test(label)
 		}
+
 
 		/** 该按钮是否正被本插件置为上传态。 */
 		function isPatchedSendButton(btn) {

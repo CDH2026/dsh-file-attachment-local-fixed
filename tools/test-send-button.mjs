@@ -226,5 +226,27 @@ await check('中文输入法选词的回车不算提交', async () => {
   assert.equal(prevented, false, '输入法组合态的回车必须放行，否则中文打不出字')
 })
 
+await check('识别全部 5 种 primaryLabel（含英文与排队/插话）', async () => {
+  const p = load()
+  const labels = ['发送消息', 'Send message', '排队发送', 'Queue message', '插话发送', 'Steer message']
+  for (const lb of labels) {
+    assert.equal(p.isSendLikeButton(makeButton(lb)), true, '应识别为发送键：' + lb)
+  }
+})
+
+await check('停止键不能被当成发送键', async () => {
+  const p = load()
+  for (const lb of ['停止生成', 'Stop generating']) {
+    assert.equal(p.isSendLikeButton(makeButton(lb)), false, '停止键必须排除：' + lb)
+  }
+})
+
+await check('无关按钮不受影响', async () => {
+  const p = load()
+  for (const lb of ['添加文件', 'Attach', '更多', '模型选择']) {
+    assert.equal(p.isSendLikeButton(makeButton(lb)), false, '无关按钮不该被改：' + lb)
+  }
+})
+
 console.log(failed === 0 ? '\n全部通过' : `\n${failed} 项失败`)
 process.exit(failed === 0 ? 0 : 1)
