@@ -429,6 +429,41 @@ await check('手动删光所有 chip（非发送）→ 孤儿文件必须回收'
   })
 })
 
+await check('发送后立即清空 occ：绝不回收（0.18.0 十二个文件全删事故）', async () => {
+  await withFresh(async (probe, log) => {
+    probe.bridge.shell = makeShell('')
+    probe.bridge.sessionId = 's1'
+    // 造 12 个已就绪的附件，模拟用户拖入一批文件后发送
+    for (let i = 0; i < 12; i += 1) {
+      probe.attachFile({ id: 'f' + i, name: 'file' + i + '.py', path: 'C:/ws/.dsh-file-attachment/2026-12-05/file' + i + '.py', isImage: false, url: null, size: 10, sessionId: 's1', status: 'ready' })
+    }
+    assert.equal(probe.attached.size, 12)
+    // 先在草稿里见到引用（seen=true）
+    const occ = []
+    for (let i = 0; i < 12; i += 1) occ.push({ clipboardText: '@C:/ws/.dsh-file-attachment/2026-12-05/file' + i + '.py', offset: i * 10, length: 3 })
+    probe.pruneAttached('s1', occ, false)
+    // 发送：occ 清空，sending=true
+    probe.pruneAttached('s1', [], true)
+    await new Promise((r) => setTimeout(r, 30))
+    const rel = log.filter((c) => c.url === '/dsh-file-attachment/release')
+    assert.equal(rel.length, 0, '发送后绝不能回收任何文件，实际回收了 ' + rel.length + ' 个')
+  })
+})
+
+await check('空草稿 + sending 未知：保守不回收', async () => {
+  await withFresh(async (probe, log) => {
+    probe.bridge.shell = makeShell('')
+    probe.bridge.sessionId = 's1'
+    const p = 'C:/ws/.dsh-file-attachment/2026-12-05/a.md'
+    probe.attachFile({ id: 'f1', name: 'a.md', path: p, isImage: false, url: null, size: 10, sessionId: 's1', status: 'ready' })
+    probe.pruneAttached('s1', [{ clipboardText: '@' + p, offset: 0, length: 3 }], false)
+    // 不传 sending（undefined）：无法判定是否发送，必须保守
+    probe.pruneAttached('s1', [], undefined)
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal(log.filter((c) => c.url === '/dsh-file-attachment/release').length, 0, '无法判定时必须保守保留')
+  })
+})
+
 await check('真发送（sending=true）时 occ 为空不回收文件', async () => {
   await withFresh(async (probe, log) => {
     probe.bridge.shell = makeShell('')

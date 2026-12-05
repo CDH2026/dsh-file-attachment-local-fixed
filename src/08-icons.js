@@ -419,6 +419,41 @@
 			return { observer, timer }
 		}
 
+		/**
+		 * 判定当前这一帧是否处于"发送流程"。
+		 *
+		 * 这是本插件历史上最贵的一个判断：写错过两次，每次都把用户刚上传的文件删光。
+		 *
+		 * 难点在于「草稿里的 chip 清空」有两种完全相反的成因：
+		 *   发送 → 文件已被那条消息引用，**绝不能删**
+		 *   手动全选删除 → 文件成了孤儿，**应该删**
+		 * 而快照上两者长得一模一样（occurrences 都是空）。
+		 *
+		 * 唯一可靠的区分信号是 phase：发送时会短暂进入 submitting/adjudicating。
+		 * 但那个窗口只有几十毫秒，轮询几乎必然错过 —— 所以必须"记住"曾经见过。
+		 *
+		 * 曾经的两个错误：
+		 *   1. 只看当帧 phase → 几乎永远判不出发送
+		 *   2. 每次见到 chip 就把记忆清掉 → 清空发生时记忆必然是空的
+		 * 两次的结果都一样：发送被当成手动删除，文件全被回收。
+		 *
+		 * @param {object} memo 跨帧记忆 { submittedAt:number }
+		 * @param {string} phase 当前 phase
+		 * @param {number} now 当前时间戳
+		 * @param {number} windowMs 记忆窗口
+		 * @returns {{ sending: boolean, recentlySubmitted: boolean }}
+		 */
+		function computeSending(memo, phase, now, windowMs) {
+			if (phase === 'submitting' || phase === 'adjudicating') {
+				// 见到发送流程：记一笔时间戳。**不要因为"草稿里有 chip"而清除它。**
+				memo.submittedAt = now
+				return { sending: true, recentlySubmitted: true }
+			}
+			const recent = typeof memo.submittedAt === 'number' && memo.submittedAt !== 0
+				&& (now - memo.submittedAt) < windowMs
+			return { sending: recent, recentlySubmitted: recent }
+		}
+
 		function FaAttachments() {
 			const [, force] = react.useState(0)
 			react.useEffect(() => {
@@ -466,20 +501,22 @@
 					el.removeEventListener('scroll', updateEdges)
 				}
 			})
-			// 发送后清空 + 草稿侧删除同步。
+			// 发送后清空 vs 用户手动删光：这两件事在快照上看起来一样（occ 变空），
+			// 但语义完全相反 —— 前者文件已被消息引用（不能删），后者是孤儿（该删）。
 			//
-			// 判定来源是输入机快照，两条规则：
-			//   1) occurrences 由有→无 **且处于发送流程** = 已发送 → 只摘卡片（文件保留）
-			//   2) occurrences 里已不含某路径 = 用户在输入框删了该 chip → 摘卡片 + 回收副本
+			// 判定"发送"不能只看当帧 phase：submitting 的窗口只有几十毫秒，
+			// 400ms 轮询几乎必然错过；而一旦错过，就只能靠"之前见过 submitting"
+			// 这个记忆。曾经的实现每次 tick 只要草稿里有 chip 就把记忆重置为
+			// plain —— 于是清空发生时记忆永远是空的，sending 恒为 false，
+			// 发送被当成"手动删光"，文件全被回收（0.18.0 的事故）。
 			//
-			// 为什么必须看 phase：光看「occ 变空」无法区分"发送"和"手动删光 chip"。
-			// 前者文件已被消息引用不能删，后者文件成了孤儿必须删。早期实现一律当发送，
-			// 于是把 chip 全删掉后工作区留下了永久孤儿（用户看到"附件池残留"）。
-			//
-			// 采集方式：优先订阅 shell.state 快照（事件驱动，不会漏掉发送瞬间），
-			// 订阅不可用时退回 400ms 轮询。两者共用同一个 tick。
+			// 正确做法：见过 submitting/adjudicating 就在 submittedAt 里记一笔，
+			// 之后一个时间窗内 occ 变空都算发送。窗口外才认为是手动删除。
 			const hadOcc = react.useRef(false)
-			const lastPhase = react.useRef('plain')
+			const submittedAt = react.useRef(0)
+			// 发送流程的记忆窗口：比一次正常发送（含模型 adjudicating）宽，
+			// 又不能长到把"发完很久后手动删 chip"误判成发送。
+			const SUBMIT_MEMORY_MS = 15000
 			react.useEffect(() => {
 				const tick = () => {
 					const snap = readShellSnapshot(bridge.shell)
@@ -487,17 +524,20 @@
 					const sid = bridge.sessionId
 					if (occ === null || sid === '') return
 					const phase = snap && typeof snap.phase === 'string' ? snap.phase : 'plain'
-					// 发送流程：点击发送之后、草稿被清空之前，phase 会经过这两个值。
-					// 记住"刚刚发过送"，因为清空发生时 phase 可能已经回落到 plain。
-					if (phase === 'submitting' || phase === 'adjudicating') lastPhase.current = phase
-					const sending = phase === 'submitting' || phase === 'adjudicating' || lastPhase.current === 'submitting'
+					const now = Date.now()
+					// 判定逻辑抽成纯函数（computeSending），便于单测覆盖这次事故。
+					const memo = { submittedAt: submittedAt.current }
+					const verdict = computeSending(memo, phase, now, SUBMIT_MEMORY_MS)
+					submittedAt.current = memo.submittedAt
+					const sending = verdict.sending
 					const has = occ.length > 0
-					if (has) { hadOcc.current = true; lastPhase.current = 'plain' }
-					else if (hadOcc.current) {
+					if (has) {
+						hadOcc.current = true
+					} else if (hadOcc.current) {
 						hadOcc.current = false
 						if (sending) {
-							// 真发送：文件已被那条消息引用，只摘卡片。
-							lastPhase.current = 'plain'
+							// 真发送：文件已被那条消息引用，只摘卡片，绝不删文件。
+							submittedAt.current = 0
 							clearAttachedFor(sid)
 							return
 						}
@@ -512,12 +552,13 @@
 						unsubscribe = st.subscribe(tick)
 					}
 				} catch (err) { unsubscribe = null }
-				const timer = setInterval(tick, 400)
+				const timer = setInterval(tick, 200)
 				return () => {
 					clearInterval(timer)
 					if (typeof unsubscribe === 'function') { try { unsubscribe() } catch (err) { /* 忽略 */ } }
 				}
 			}, [])
+
 			const sid = bridge.sessionId
 			const entries = Array.from(attached.values()).filter(e => {
 				// 正常按会话过滤；但粘贴/拖入可能发生在会话桥就绪前（sessionId 为空），
