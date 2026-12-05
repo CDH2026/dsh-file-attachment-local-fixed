@@ -53,7 +53,14 @@
 		}
 		function clearAttachedFor(sid) {
 			let changed = false
-			for (const [id, e] of attached) if (e.sessionId === sid) { attached.delete(id); changed = true }
+			for (const [id, e] of attached) {
+				if (e.sessionId !== sid) continue
+				// 文本卡片没进草稿，发送事件与它无关；若一并清空，用户还没点「填入」就丢了内容。
+				// 未注入的文本卡片保留，注入过的由用户点卡片或移除按钮处理。
+				if (e.kind === 'text') continue
+				attached.delete(id)
+				changed = true
+			}
 			if (changed) emitAttached()
 		}
 		// 草稿侧删除同步：occ 为当前草稿的 chip 投影；某卡片路径已无对应 @引用 chip 时移除该卡片。
@@ -69,6 +76,11 @@
 			let changed = false
 			for (const [id, e] of attached) {
 				if (e.sessionId !== sid) continue
+				// 文本卡片不落在草稿里，没有路径也没有 @引用，因此不参与「引用消失即移除」判定。
+				// 否则它会在下一轮 400ms 轮询中被当成孤儿删掉——这正是「只剩提示、卡片消失」的成因。
+				if (e.kind === 'text') continue
+				// 没有路径的条目同样不该按引用判定。
+				if (typeof e.path !== 'string' || e.path === '') continue
 				const plain = '@' + e.path
 				const quoted = '@"' + e.path + '"'
 				if (live.has(plain) || live.has(quoted) || live.has(e.path)) continue

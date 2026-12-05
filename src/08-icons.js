@@ -236,7 +236,12 @@
 				return () => clearInterval(timer)
 			}, [])
 			const sid = bridge.sessionId
-			const entries = Array.from(attached.values()).filter(e => e.sessionId === sid)
+			const entries = Array.from(attached.values()).filter(e => {
+				// 正常按会话过滤；但粘贴/拖入可能发生在会话桥就绪前（sessionId 为空），
+				// 这类条目属于"当前会话"，不能因空 id 与 sid 不匹配而隐藏。
+				if (sid === '') return true
+				return e.sessionId === sid || e.sessionId === ''
+			})
 			if (entries.length === 0) return null
 			// 新增条目时滚到末尾（与官方一致），静默处理 scrollLeft
 			const grew = countRef.current !== null && entries.length > countRef.current
