@@ -1,20 +1,26 @@
 # 接手文档（HANDOFF）
 
-> 给下一个 agent 或未来自己看。只写「现在是什么样」「怎么改」「还剩什么」，不写心路历程。
-> 最后更新：2026-12-05，版本 0.11.1，分支 `feat/zero-copy-and-paste`
+> 给下一个 agent 或未来自己看。只写「现在是什么样」「怎么改」「踩过什么坑」「还剩什么」。
+> **最后更新：2026-12-06，版本 0.22.1**，分支 `feat/zero-copy-and-paste`
+>
+> 这份文档在 0.22.1 时**整体重写过**：旧版停在 0.11.1，
+> 而 0.12~0.22 这十个版本重写了上传链路的核心（占位机制），并踩了三次数据丢失事故。
+> 接手前请先读 §6「踩过的坑」，那里每一条都对应一次真实事故。
 
 ---
 
 ## 1. 这是什么
 
 `dsh-file-attachment-local-fixed` —— DeepSeek Harness 的文件附件插件。
-基础是 `@wszhoho/dsh-file-attachment` 0.6.2，修掉了它在 DSH 0.2.1-rc.2 上的两处上游缺陷，
-之后自行扩展了图标主题、零拷贝、附件回收、剪贴板文本卡片等。
+基础是 `@wszhoho/dsh-file-attachment` 0.6.2，修掉它在 DSH 0.2.1-rc.2 上的两处上游缺陷，
+之后大幅扩展：图标主题、零拷贝、占位式上传、附件回收、剪贴板文本卡片、引用失效提示、拖放遮罩。
 
 **仓库**：`git@github.com:CDH2026/dsh-file-attachment-local-fixed.git`
 **本地源码**：`C:\Users\user\.dsh\plugins\dsh-file-attachment-local-fixed`
 **已装到**：`~/.dsh/profiles/desktop`（profile 名 `desktop`）
 **打包件目录**：`~/.dsh/plugins/pkg/`
+**调试日志**：`~/.dsh/file-attachment-audit.log`（开关见 §8）
+**dsh 应用包**：`D:/dsh/resources/app.asar`（读法见 §11.2）
 
 ---
 
@@ -22,17 +28,13 @@
 
 ```
 dsh-file-attachment-local-fixed/
-├── src/                 客户端源码，按职责拆成 13 个模块（见 §3）
+├── src/                 客户端源码，按文件名数字顺序拼接（见 §3）
 ├── lib/
-│   ├── client.js        构建产物：src/ 拼接而成，约 110 KB
-│   ├── index.js         宿主半：webServer 路由、文件落盘、配置读写
+│   ├── client.js        构建产物（src/ 拼接，约 150 KB）—— 勿手改
+│   ├── index.js         宿主半：webServer 路由、落盘/占位/回收、配置
 │   └── icon-adapters.js 图标适配器（ES 模块，构建时内联进 client.js）
-├── themes/              图标主题资源，随包发布，宿主按需下发
-│   ├── catalog.json     主题目录（名称/版本/变体/图标数）
-│   ├── material.json    637 图标 · 1393 扩展名 · 3 变体
-│   ├── vscode.json      1777 图标 · 573 扩展名
-│   └── seti.json        169 图标 · 197 扩展名
-├── tools/               构建链 + 一个回归测试（见 §4）
+├── themes/              图标主题资源（catalog/material/vscode/seti）
+├── tools/               构建链 + 4 个回归测试
 ├── build/               构建中间产物，**不进版本库**
 ├── cordis.patch.yml     插件挂载行
 └── package.json
@@ -40,224 +42,361 @@ dsh-file-attachment-local-fixed/
 
 ---
 
-## 3. 客户端源码模块（src/，按文件名数字顺序拼接）
+## 3. 客户端模块地图（src/，按文件名顺序拼接）
 
-| 文件 | 职责 | 改动风险 |
+| 文件 | 职责 | 风险 |
 | --- | --- | --- |
-| `00-platform.js` | `isDesktop()` / `hostPathOf()`，读 preload 的 `__DSH_HOST_PATHS__` | 低 |
-| `00-text-name.js` | 粘贴文本的命名规则（标题提取/清洗/截断） | 低，有测试 |
+| `00-platform.js` | `isDesktop()` / `hostPathOf()` | 低 |
+| `00-text-name.js` | 粘贴文本命名规则（标题/清洗/截断） | 低，有测试 |
+| `01-themes.js` | 主题加载与缓存 | 低 |
 | `02-adapters.js` | **自动生成**，源自 `lib/icon-adapters.js`，勿手改 | — |
-| `03-state.js` | 模块级共享状态（bridge、`attachMode`、阈值常量） | 中 |
+| `03-state.js` | 共享状态、`inject` 声明、阈值常量 | **中**（inject 改错整体失效） |
 | `04-native-attach.js` | 接管原生 📎、`applyConfig()` | 中 |
-| `05-intake.js` | 附件登记/移除/回收、`pruneAttached`、`removeDraftRefs` | **高**，见 §6 |
-| `06-image.js` | 图片缩放、`runBatch` 上传主流程、`onPaste` | **高** |
-| `07-attachment-ui.js` | 附件条 CSS（`.dfa-*` 类） | 低 |
-| `08-icons.js` | 附件条组件、图标渲染、文本卡片 | 中高 |
-| `09-chat-render.js` | 聊天区消息渲染、`@路径` chip、灯箱 | 中 |
-| `10-settings.js` | 设置页（主题/落盘方式/VLM） | 中 |
+| `05-intake.js` | 附件登记/移除/回收、`pruneAttached`、`releaseEntry`、宿主调用、`sha256Hex` | **高** |
+| `06-image.js` | 上传主流程 `runBatch`（三阶段）、`onPaste`、目录递归、拖放遮罩、文本卡片 | **高** |
+| `07-attachment-ui.js` | 附件条 CSS（`.dfa-*`） | 低 |
+| `08-icons.js` | 附件条组件、图标、文本卡片交互、发送键接管、延迟清扫 | **中高** |
+| `09-chat-render.js` | 聊天区渲染、`@路径` chip（可点击）、失效探测、灯箱 | 中 |
+| `10-settings.js` | 设置页 | 中 |
 | `11-apply.js` | 生命周期入口、槽位注册 | 中 |
 
-> **为什么还拼成一个文件**：客户端模块系统只能加载 `/plugins/<id>/client.js` 一个入口，
-> 无法 import 同包兄弟文件。拆分只改善可维护性，运行时形态不变。
+**为什么还拼成一个文件**：客户端模块系统只能加载 `/plugins/<id>/client.js` 一个入口，
+无法 import 同包兄弟文件。拆分只改善可维护性，运行时形态不变。
 
 ---
 
-## 4. 构建链
+## 4. 宿主路由（lib/index.js）
 
-```sh
-# 改完 src/ 下任意模块后重建
-node tools/build-client.mjs
+| 路由 | 作用 |
+| --- | --- |
+| `POST /save` | 一次性落盘（含内容去重） |
+| `POST /reserve` | **占位**：建空文件 + `.dfa-pending` 标记，立刻返回路径 |
+| `POST /fill` | 把内容写进占位，清标记、登记索引 |
+| `POST /release` | **真删除**（unlink）+ 引用计数 + 取消墓碑（内存） |
+| `POST /stat` | 批量探测路径是否存在（引用失效提示用） |
+| `POST /pending` | 查询哪些占位尚未填充 |
+| `GET/POST /config` | 读写 `~/.dsh/file-attachment.json` |
+| `GET /theme[?id=]` | 下发图标主题 |
+| `POST /describe` | VLM 识图 |
+| `GET /audit?limit=N` | 读取审计日志（需开关） |
 
-# 重建图标主题（需要先准备 build/vendor 下的 4 个上游包，见 .gitignore 注释）
-node tools/build-themes.mjs build/vendor build/themes
-node tools/emit-themes.mjs build/themes themes
+---
 
-# 命名规则回归测试
-node tools/test-text-name.mjs
+## 5. 核心机制：三阶段并行上传
 
-# 宿主去重/回收回归测试（落盘去重、引用计数、路径校验）
-node tools/test-host-dedupe.mjs
+0.16 之后的主链路，**改之前务必读懂**。
 
-# 客户端卡片生命周期测试（填入/叉掉/删chip 三条路径 + 去重）
-node tools/test-card-lifecycle.mjs
+```
+阶段 A（并行）批量 reserve
+        ├─ 客户端先算 sha256 → 随 reserve 送给宿主
+        ├─ 宿主按「工作区根 + sha256 + 文件名」查索引
+        │    命中且文件在 → 直接返回该路径（deduped:true, pending:false）
+        │    未命中        → 建空占位 + pending 标记 + 预登记索引
+        └─ 同目录"选路径+创建"用 Promise 链**串行化**（见 §6.2）
+
+阶段 B（串行）插 chip
+        └─ 必须串行！每次插入都改编辑器状态，并发会踩 draftRev 导致 chip 丢失
+           命中 deduped 的条目直接标 ready，跳过 fill
+
+阶段 C（并行，上限 4）fill 写内容
+        └─ 失败只把卡片状态改 failed，chip 和卡片都保留，可点重试
 ```
 
-`tools/` 里保留的都是长期需要的；此前 20+ 个一次性重构脚本已删除。
+**占位机制的意义**：把「上传耗时」与「草稿绑定」解耦。
+上传期间用户改草稿/发送/全选删除，都不会让已经开始的上传变成无主孤儿。
 
-> `test-host-dedupe.mjs` 不 import `lib/index.js`（它依赖 `@deepseek-ai/dsh-tools`，
-> 插件目录里解析不到），而是从源码里抽出被测函数在本进程求值——测的仍是随包发布的代码。
-> `test-card-lifecycle.mjs` 用最小 DOM/React 桩求值拼接产物，并插入探针取到闭包内部函数。
+**失败重试**：原始 `File` 存在 `retryHandlers` 闭包里，重试不需要用户重新拖文件。
 
-**打包安装**：
+---
+
+## 6. 踩过的坑（改代码前必读）
+
+按事故严重程度排序。**每一条都是真金白银换来的，不要"优化"掉。**
+
+### 6.1 草稿清空 ≠ 可以删文件（三次数据丢失事故）
+
+`occurrences` 变空有两种成因，语义完全相反：
+- **发送** → 文件已被消息引用，**绝不能删**
+- **手动全选删除** → 文件成孤儿，**应该删**
+
+**关键事实（读 dsh composer 源码确认）**：
+> 普通发送走 `SubmitMachine.beginDetached()`，它把 `phase` 直接设成 `"plain"`。
+> **只有命令型消息（`/xxx`）才会经过 `submitting` / `adjudicating`。**
+> 已发布的快照只有 `draftRev / phase / occurrences / queue`，
+> **没有任何"刚发送过"的标记。**
+
+所以任何基于 `phase` 的判据在普通发送路径上**必然失败**（0.18.0、0.18.1 两次都栽在这里）。
+
+**现行方案（0.20.0 起）**：用「这条引用有没有在聊天区出现过」判定。
+```
+发送成功 → 消息渲染 → markSentPath 登记该 @路径（见 09-chat-render.js）
+手动删光 → 不产生新消息 → 路径从未登记
+
+草稿清空时：
+  1. 先摘卡片、保留文件 → queueSweep 记进 pendingSweepState
+  2. CONFIRM_MS(3s) 后 runPendingSweep 判定：
+       在 sentPaths 里 → 是发送，文件保留
+       不在           → 是手动删除，回收副本
+```
+
+判据不依赖 dsh 内部状态机，问的就是"这条附件到底发出去没有"本身。
+
+### 6.2 并行 reserve 会抢同一路径
+
+`"检查存在 → 创建"` 不是原子的。12 个请求同时进入全都读到 `fileExists=false`，
+全抢同一个 target → 多个 plan 拿到同一 path → 阶段 B 判重 → 把**正在用的文件删掉**。
+
+**必须用 `reserveChains`（进程内 Promise 链）串行化同一日期目录下的「选路径+创建」。**
+`handleSave` 同理。宿主是单进程，进程内锁足够。
+
+### 6.3 绝不能改 `aria-label` 来标记发送键状态
+
+0.17.0 的"一直转圈"：把发送键的 `aria-label` 改成"正在上传"，
+下一轮扫描用 `isSendLikeButton` 读 label 判断 → 认不出 → 永远走不到还原分支。
+
+**规则**：
+- 上传态只用 `data-dfa-uploading` 属性标记
+- **绝不改 `aria-label`**
+- `SEND_UPLOAD_MAX_MS`(120s) 超时强制还原 —— 宁可早还原，不可永久禁用
+- `countUploading()===0` 时**无条件还原**，不做二次判断
+- 按钮识别要覆盖全部 5 种 label：`发送消息/Send message`、`排队发送/Queue message`、
+  `插话发送/Steer message`；排除 `停止生成/Stop generating`
+
+### 6.4 `pointer-events:none` 挡不住回车
+
+上传中禁用发送键的鼠标点击，但回车走的是输入机键盘提交，**根本不经过按钮**。
+必须由 `onKeyDownCap`（capture 阶段）独立拦截：
+- 只拦 `Enter`/`NumpadEnter` 且无修饰键（`Shift+Enter` 是换行，放行）
+- `isComposing === true` 时放行（否则中文输入法选词的回车被吃掉）
+- 只在 `[data-composer-card]` 内生效
+
+### 6.5 失效标记的缓存必须会过期
+
+0.20.0 之前用 `probedRefs`（Set）永久记住"探过了"。后果：
+上一轮文件被删 → 缓存成 missing → 重新上传同名文件（路径完全相同）
+→ 因为已探过，永远不再重探 → **文件明明存在却一直显示"已失效"**。
+
+现在用 `probedAt`（Map 存时间戳）+ 两级 TTL：
+- 存在的路径 60s 内不重复问
+- **失效的路径 5s 后就重验**（让"恢复"立即可见）
+
+### 6.6 `remote.path` 不存在（0.22.1 修）
+
+0.22.0 写成 `ctx.remote.path.open(...)`，运行时 toast："remote.path 不可用"。
+
+**正确的调用面在 session 作用域**：
+```js
+ctx.remote.session.openWorkspacePath({ path, action? })  // → { ok }
+ctx.remote.session.canOpenWorkspacePath()                 // → { ok, value }
+```
+且 `inject` 必须同时声明 `"remote"` 和 `"remote.session"`。
+参考官方 `@deepseek-ai/dsh-client-ui-open-in-app` 的 `OpenInAppPathController`。
+
+### 6.7 `setDraft` 会清空所有 Lexical 节点
+
+写草稿一律走 `shell.insertText(text, span)`（span 用 `caretSpan()` 的 detect 坐标）。
+`setDraft` 只在宿主没有 `insertText` 时兜底。移除引用走 `shell.insertText('', span)`。
+
+### 6.8 删除是真删除，不要用软删除逃避
+
+回收的唯一目的是**释放空间**。曾改成"移到 .trash"，既不释放空间、
+又给判定缺陷正名，被用户当场指出并撤销。
+
+**出现误删要修判定逻辑，不是把删除改成移走。** 日志是调查手段，不是替代品。
+
+### 6.9 成功路径不要弹 toast
+
+卡片出现/消失、文字进输入框本身就是反馈。只有「用户以为成了、实际没成」才说话。
+
+### 6.10 其他
+
+- `src/02-adapters.js` 是生成文件，改 `lib/icon-adapters.js`
+- 构建脚本会剥离 `export` 关键字，产物里不能有
+- 回收路由的路径前缀校验必须带分隔符（`base + sep`，防 `.dsh-file-attachment-evil` 绕过）
+- 剪贴板截图的 `File.type` 常为空，必须回退到 `DataTransferItem.type` + 扩展名兜底
+  （0.14.0 重写时弄丢过一次，表现为"粘贴的图没了"）
+- `readEntries` 每次最多返回 100 项，**必须循环读到空数组**（少循环会静默丢文件）
+
+---
+
+## 7. 测试与构建
+
 ```sh
 cd ~/.dsh/plugins/dsh-file-attachment-local-fixed
-pnpm pack && mv dsh-file-attachment-local-fixed-<ver>.tgz ~/.dsh/plugins/pkg/
-dsh plugin --profile desktop add file:<tgz 绝对路径>
-```
-版本号**必须递增**，否则 pnpm 会跳过重装。
 
----
+# 改完 src/ 任意模块后重建（必须）
+node tools/build-client.mjs
 
-## 5. 已完成能力
-
-| 能力 | 说明 |
-| --- | --- |
-| 拖拽/粘贴/📎 上传 | 不限文件类型，目录拒绝 |
-| 附件条 | 64px 缩略图 / 240×64 文件卡，滚轮横滑 + 边缘箭头 |
-| 图标主题 | 三套内置，设置页切换，缺图标时显示扩展名徽标 |
-| 零拷贝 | 桌面端直接 `@原路径`，不复制；默认开启，可切拷贝 |
-| 附件回收 | `POST /release`，**软删除**：移入 `.dsh-file-attachment/.trash/`，**永不 unlink**；带引用计数 |
-| 落盘去重 | 内容 sha256 + 文件名 + 工作区根相同 → 复用同一副本，不再堆 `a-1.txt` |
-| 附件去重 | 同一路径已在附件条里 → 不再重复建卡（零拷贝与拷贝统一） |
-| 剪贴板长文本 | >2000 字符转文本卡片；**落盘成工作区 .txt**，点填后卡片消失并回收 |
-| 删除同步 | 叉卡片 / 点填入 / 删草稿 chip → 卡片消失并回收副本（**发送不回收**） |
-| 静默成功 | 卡片出现在附件条就是反馈，成功路径不再弹 toast |
-| 备选徽标 | 透明背景 + 淡蓝扩展名文字，深色模式换色 |
-
----
-
-## 6. 已知坑（改代码前必读）
-
-0. **删除是真删除；不要用「软删除」逃避设计缺陷**
-   `handleRelease` 直接 `unlink`。回收存在的唯一目的就是**释放已上传但不再需要的
-   附件所占的空间**。曾有一版改成「移到 .trash」，结果是：既不释放空间，
-   又给一个判定缺陷正了名——用户当场指出这是错的，已撤销。
-
-   如果出现"文件被误删"，正确做法是修判定逻辑（见下面第 1 条），
-   而不是把删除改成移走。日志/审计可以是调查手段，但不能替代修正设计。
-
-1. **「草稿里 chip 清空」有两种含义，必须靠 phase 区分（0.15.0 修过）**
-   发送后草稿清空、`occurrences` 为空，但**那条已发出的消息里仍是一个 `@绝对路径`**，
-   删了它聊天记录就留下永久死链。反过来，用户手动把 chip 全删光时，文件成了孤儿，
-   不删就永久占着工作区（就是用户报的「附件池残留」）。
-
-   早期实现只看 `occ.length === 0` 就一律当"发送"处理，于是第二条路永远不回收。
-   现在 `pruneAttached(sid, occ, sending)` 多一个 `sending` 参数，由调用方判定：
-   - `phase === submitting/adjudicating`，或"刚经历过提交"的锁存 → `sending = true`
-     → `clearAttachedFor` 只摘卡片，**绝不回收文件**
-   - 否则 → 落到回收分支，清理孤儿副本
-
-   同时把 400ms 轮询升级为 `shell.state.subscribe()` 事件驱动（轮询保底）：
-   发送瞬间的 phase 变化可能整个落在两次轮询之间，靠轮询会漏掉。
-
-2. **`pruneAttached` 的 `seen`/`misses` 是防误杀护栏**
-   刚 `insertReference` 的条目在下一帧投影里可能还看不见。因此：
-   - `seen=false` 时永不判死（等它至少被看见一次）
-   - 要连续 3 轮（约 1.2s）都见不到才移除，容忍编辑器投影抖动
-   去掉这两层，就会出现「刚拖进去的卡片闪一下就没」。
-
-3. **文本卡片的生命周期只由两个用户动作终结**
-   文本卡片**不插 `@引用`**（草稿保持干净），所以它不能按「草稿里还有没有引用」判定存活。
-   `pruneAttached` / `clearAttachedFor` 里都有 `if (e.kind === 'text') continue`。
-   它的消亡只有两条路：**点「填入到输入框」**与**叉掉卡片**（都是 `releaseEntry(e,false)`）。
-   发送消息**不会**清掉它——草稿清空不代表用户想丢内容。
-   **新增任何无路径/无引用条目类型，必须同步加分支。**
-
-4. **`releaseEntry` 的顺序是硬约束**
-   先 `removeDraftRefs` → 再 `detachFile` → 最后 `requestRelease`。
-   `requestRelease` 靠遍历 `attached` 判断「是否还有其它条目共用同一路径」，
-   若不先摘除自己，检查恒为真，回收永远不触发。
-
-5. **成功路径不要弹 toast**
-   拖入成功、文本卡片加入、点填入成功——这些都有可见的界面反馈（卡片出现/消失、
-   文字进了输入框）。再弹一个「已插入 1 个」「已填入输入框」只会变成噪音，
-   多个文件时还会连成一串。只有「用户以为成了、实际没成」才值得说话。
-
-6. **`setDraft` 会清空所有 Lexical 节点**
-   写入草稿一律走 `shell.insertText(text, span)`（`span` 用 `caretSpan()` 的 detect 坐标），
-   `setDraft` 只在宿主没有 `insertText` 时兜底。移除引用走 `shell.insertText('', span)` 按 chip 的 detect span 精确删除，
-   **不要用 `setDraft` 重写全文**，否则其余 chip 全被拍平。
-   文本卡片「填入」同样受此约束——它插进去的是纯文本，但草稿里可能已有别人的 chip。
-
-7. **同一路径 = 同一个附件（去重的唯一判据）**
-   拷贝模式下宿主按「sha256 + 文件名 + 工作区根」去重并复用同一路径，零拷贝模式下路径就是原文件。
-   两条路殊途同归：**路径相同即重复**，由 `findAttachedByPath` 判定。
-   不要去算内容哈希——客户端拿不到一致的文件字节（图片会先缩放）。
-
-8. **回收路由的路径前缀校验必须带分隔符**
-   `base + sep` 而非 `base`，否则 `.dsh-file-attachment-evil` 能绕过。
-
-9. **`src/02-adapters.js` 是生成文件**
-   改 `lib/icon-adapters.js`，不要改它；下次构建会覆盖。
-
-10. **构建脚本会剥离 `export` 关键字**
-   `src/` 下模块可写成 ES 模块便于单测，但拼接产物里不能有 `export`。
-
-
----
-
-## 7. 未完成的工作
-
-按收益排序。
-
-### A. 文件夹拖入平铺（收益高，难度中低）
-桌面端 `webkitGetAsEntry()` 可拿目录句柄递归展开；浏览器端拿不到（官方文案也承认桌面端限制）。
-重名已有处理（`handleSave` 自动加 `-1`、`-2` 后缀）。
-**注意**：平铺后每个文件都零拷贝，收益被放大，应先做这个。
-
-### B. Office/PDF → Markdown 解析工具（收益最高，难度最高）
-做成 `parse_document(path) -> markdown` 工具，AI 按需调用，与现有 `read` 同型。
-
-关键事实：
-- **`libreoffice-kit.exe`（178 MB）已在应用包内**，`@deepseek-ai/libreoffice-kit` 是官方包
-- 但它是宿主侧二进制，插件能否直接调需验证（可能要经宿主路由代理）
-- OCR 是唯一需额外调研的：`tesseract.js` 纯 JS 精度有限；PaddleOCR 更强但要 Python 环境
-
-建议分工：docx/pptx/xlsx → LibreOffice；PDF 文本层 → pdfjs 或 LibreOffice；扫描件 OCR → 待定。
-
-测试文件（用户已备好，13 个，20KB~20MB）：
-```
-F:\Program Files\VScodeMyCodes\python工作台\测试文件夹行不行\
-  sample_20kb.xlsx  sample_100kb.docx  sample_200kb.epub
-  sample_1mb.xlsx   sample_5mb.pptx    sample_20mb.docx
-  create_*.py（对应的生成脚本）
+# 四套回归测试（共 53 项）
+node tools/test-text-name.mjs       # 9 项  粘贴文本命名
+node tools/test-host-dedupe.mjs     # 15 项 宿主：落盘/去重/占位/回收/并发
+node tools/test-card-lifecycle.mjs  # 18 项 客户端：卡片生命周期/延迟清扫
+node tools/test-send-button.mjs     # 11 项 发送键接管/回车拦截/label 识别
 ```
 
-### C. 拖放遮罩文案（难度中，有冲突）
-官方 `DropOverlay` 文案是「文件或图片拖动到此处即可添加」（locale key `attachment.dropTitle`）。
-当前插件在 capture 阶段**拦截**了它。
-要做需先定：覆盖官方文案，还是让官方文案直接显示。涉及与官方组件争用，需实测。
+**打包安装**（版本号必须递增，否则 pnpm 跳过重装）：
+```sh
+pnpm pack
+mv dsh-file-attachment-local-fixed-<ver>.tgz ~/.dsh/plugins/pkg/
+# 改 profiles/desktop/package.json 里的 file: 指向新 tgz
+cd ~/.dsh/profiles/desktop && pnpm install
+```
 
-### D. 上传队列 + 暂停（难度中）
-现在上传是串行等待，没有可暂停的中间态。
-用户要的「暂停上传」语义是：**拷贝模式 + 正在上传中**才有效（已传完的无效）。
-需要先改成并发队列 + 可中断状态机。
+安装后**必须重启桌面端**才生效。用 md5 校验仓库与安装副本一致。
 
-### E. 视频/音频播放（已搁置）
-已查明：官方 `documentpreview` 的渲染器清单里**没有**视频音频，`sidebar-browser` 只接受 HTTP(S) URL。
-所以「用 dsh 自带浏览器播放」走不通。将来要做必须自建播放器（`<video>`/`<audio>` + 灯箱扩展）。
-**技术风险**：视频拖进度条需要宿主 `/api/file` 支持 Range（206），未验证。
+### 测试的写法约定
 
-### F. 引用失效提示（小）
-零拷贝的原文件被移动/删除后引用会失效，目前**无任何提示**。
-考虑：灰化 + 红色波浪线，或加载失败时提示。
+- `test-host-dedupe.mjs` **不 import** `lib/index.js`（它依赖 `@deepseek-ai/dsh-tools`，
+  插件目录解析不到），而是从源码里抽出被测函数在本进程求值。
+- `test-card-lifecycle.mjs` / `test-send-button.mjs` 用最小 DOM/React 桩求值拼接产物，
+  并插入探针取闭包内部函数。
+- **加回归测试时先做对照实验**：把修复还原成旧写法，确认测试会变红。
+  这轮多次出现"测试全绿但 bug 仍在"，都是因为测试没覆盖到真正出错的那一层。
 
 ---
 
-## 8. 已废弃的设计（不要再做）
+## 8. 配置与调试
+
+### 审计日志（可开关）
+
+排查"附件莫名消失"必须能追溯。默认关闭，两种打开方式：
+
+```jsonc
+// ~/.dsh/file-attachment.json
+"auditLog": true          // 持久开关
+```
+```sh
+export DSH_FILE_ATTACHMENT_AUDIT=1   # 临时排查，优先级更高，不用改配置
+```
+
+日志落在 `~/.dsh/file-attachment-audit.log`，每行一条 JSON。
+埋点：`reserve` / `reserve.deduped` / `save` / `fill.ok` / `fill.missing` / `fill.cancelled`
+/ `release.retain` / `release.reject` / `release.unlink`（含 reason + 客户端调用栈）。
+
+读取：`GET /dsh-file-attachment/audit?limit=N`
+
+**排查用法**：按时间对齐现象即可定位到具体代码路径。
+这轮三次数据丢失事故，有日志的那次（`reason=pruneAttached:chip-removed`）几分钟就定位了，
+没日志的前两次只能靠用户描述反推。
+
+### 其他配置项
+
+`~/.dsh/file-attachment.json`：`iconTheme` / `iconVariant` / `attachMode`(
+`zero-copy`|`copy`) / `bindings` / `vlm` / `auditLog`
+
+附件落盘：`<工作区>/.dsh-file-attachment/<日期>/<文件名>`
+
+---
+
+## 9. 当前未解决 / 待推进
+
+### 9.1 【最优先】chip 点击打开文件 —— 0.22.1 已改，**待真机验证**
+
+0.22.0 用错了 API（`remote.path`），用户实测 toast："无法打开：remote.path 不可用"。
+0.22.1 已改成 `remote.session.openWorkspacePath` 并补上 `inject: "remote.session"`。
+
+**验证要点**：
+1. 在聊天区点一个已发出的文件 chip，应调起系统默认程序
+2. 若仍失败，看 toast 的具体文案：
+   - "remote.session 不可用" → inject 没生效，检查 `03-state.js` 的 inject 数组
+   - "打开失败：xxx" → API 签名不对，对照 §6.6 官方源码
+3. 可以用一个 `aaa.html` 之类的无害文件测（应直接用浏览器打开）
+
+### 9.2 Markdown 解析 —— 调研已做，结论是"没有现成程序"
+
+详见同目录 `markdown调研报告.md`。要点：
+- 本机无 pandoc/markdown，npm 依赖无 marked/markdown-it/micromark/remark
+- dsh 包内无独立解析包（两处"疑似命中"逐条核对均为误报）
+- 内置 `libreoffice-kit` **不支持输出 md**（只有 pdf/xlsx/ods/png/pptx/odt/docx/csv/txt）
+
+**方向建议**：需求本质是「文档 → markdown」而非「markdown → html」。
+应该做 **docx/xlsx 自解析**（它们就是 `zip + XML`，`node:zlib` 即可，零新依赖），
+而不是去找一个并不存在的 markdown 解析器。
+
+### 9.3 蓝字段收展 / 搜索（用户明确暂缓）
+
+500 个 chip 会淹没输入框。真做时注意：**痛点是"在一堆 chip 里找不到要删的那个"**，
+折叠解决不了这个，得先做过滤/搜索。
+
+### 9.4 文件夹拖入平铺 —— 已做，待实测
+
+`06-image.js` 的 `flattenDirectory` / `expandDroppedItems`：
+- 上限 `DIR_FLATTEN_LIMIT=500`
+- 平铺名带相对路径前缀，落盘用 basename，卡片 label 保留相对路径
+
+### 9.5 Office/PDF → Markdown 工具
+
+`libreoffice-kit` 在包内（`app.asar.unpacked/dsh/node_modules/@deepseek-ai/libreoffice-kit`，
+配套原生引擎 `libreoffice-kit-win32-x64`）。**两个未验证的前提**：
+- 它要求 Node ≥22.19，插件声明的是 ≥18
+- 它是 `@deepseek-ai/` 包，插件目录内解析不到，可能需经宿主路由代理
+
+### 9.6 其他小项
+
+- 视频/音频播放（官方渲染器清单里没有，要做只能自建播放器）
+- 上传队列 + 暂停（现在串行等待，没有可暂停中间态）
+- 零拷贝原文件被移动后没有自动重定位
+
+---
+
+## 10. 已废弃的设计（不要再做）
 
 | 项 | 原因 |
 | --- | --- |
-| 自定义图标绑定（点预览格换图标） | 需求蔓延；已改为三套完善主题 + 备选徽标 |
-| 图标数据内联进 client.js | 曾让 client.js 涨到 4.21 MB；已改为 `themes/` + 宿主路由下发 |
-| 用 `setDraft` 清理草稿引用 | 会拍平所有 chip |
-| 「点击卡片切换删除线表示暂不发送」 | 判定为假需求（等价于直接删 chip） |
+| 软删除到 `.trash` | 既不释放空间，又给缺陷正名（§6.8） |
+| `.dfa-cancelled` 磁盘墓碑 | 在用户工作区留一堆不可读文件，改内存 Set |
+| 用 `phase` 判断是否发送 | 普通发送恒为 `plain`（§6.1） |
+| 改 `aria-label` 标记上传态 | 下一轮认不出按钮（§6.3） |
+| 永久缓存失效标记 | 文件恢复后仍显示"已失效"（§6.5） |
+| `ctx.remote.path.open` | 该命名空间不存在，正确是 `remote.session`（§6.6） |
+| 自定义图标绑定 | 需求蔓延；已改为三套完善主题 + 备选徽标 |
+| 图标数据内联进 client.js | 曾让产物涨到 4.21 MB；已改为 `themes/` 由宿主下发 |
+| 「点击卡片切换删除线表示暂不发送」 | 判定为假需求 |
 
 ---
 
-## 9. 配置与状态位置
+## 11. 给下一个 agent 的建议
 
-| 项 | 路径 |
-| --- | --- |
-| 用户配置 | `~/.dsh/file-attachment.json`（iconTheme / iconVariant / attachMode / vlm） |
-| 附件落盘 | `<工作区>/.dsh-file-attachment/<日期>/<文件名>` |
-| 插件安装 | `~/.dsh/profiles/desktop/node_modules/dsh-file-attachment-local-fixed` |
-| 打包件 | `~/.dsh/plugins/pkg/dsh-file-attachment-local-fixed-*.tgz` |
+### 11.1 先读 §6，再动手
 
-**宿主路由**（`lib/index.js`）：
-- `POST /dsh-file-attachment/save` 落盘
-- `POST /dsh-file-attachment/release` 回收
-- `GET  /dsh-file-attachment/config` 读配置
-- `POST /dsh-file-attachment/config` 写配置
-- `GET  /dsh-file-attachment/theme[?id=]` 下发图标主题
-- `POST /dsh-file-attachment/describe` VLM 识图
+四轮里三次数据丢失都集中在「发送/删除」这个区域。
+不要在没读懂 §6.1 的情况下改 `pruneAttached` / `clearAttachedFor` / `releaseEntry`。
+
+### 11.2 读 dsh 源码再猜 API
+
+0.22.0 的 `remote.path` 就是猜的，一个 toast 就暴露了。读 asar 的方法：
+
+```js
+const fs = require('fs')
+const b = fs.readFileSync('D:/dsh/resources/app.asar')
+const hdrSize = b.readUInt32LE(12)
+const hdr = b.slice(16, 16 + hdrSize).toString('utf8')
+const json = JSON.parse(hdr.slice(hdr.indexOf('{'), hdr.lastIndexOf('}') + 1))
+// 递归找文件 → 读 dataStart + offset .. +size
+const dataStart = 16 + hdrSize
+```
+关键包：`dsh-client-ui-conversation`（输入机/发送状态机）、
+`dsh-client-ui-open-in-app`（打开文件）、`dsh-client-ui-attachment`（官方附件样式）。
+
+### 11.3 加测试后做对照实验
+
+把修复还原成旧写法，确认测试变红。否则你不知道测试有没有覆盖到。
+这轮多次出现"测试全绿但 bug 仍在"。
+
+### 11.4 打开审计日志再改上传/回收逻辑
+
+关着的时候排查只能靠猜，而且会让用户反复当测试机。
+
+### 11.5 不要为了让测试通过而改断言
+
+除非设计本身变了 —— 并且要在 commit 里写清为什么。
+
+### 11.6 这个用户会验证得很细
+
+他会：
+- 连续传 12 个同名文件测去重
+- 全选删除测孤儿清理
+- 发消息后回来检查文件还在不在
+- 盯着日志看 `reason` 字段
+
+**所以：改完先自己用日志验证一遍，再交付。**

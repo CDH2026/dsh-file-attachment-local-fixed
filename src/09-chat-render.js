@@ -261,18 +261,22 @@
 		}
 		// ---- 在系统中打开文件（已发出的 chip 可点击）----
 		//
-		// dsh 的官方做法是走 `ctx.remote` 的 path.open / path.reveal
-		// （见 @deepseek-ai/dsh-client-ui-open-in-app 的 OpenInAppPathController）。
-		// 插件注入了 `remote` 服务，可以直接用。
+		// 走 dsh 官方的远程能力（与 @deepseek-ai/dsh-client-ui-open-in-app 同一套）。
+		//
+		// **踩过的坑（0.22.0）**：一开始以为 API 是 `ctx.remote.path.open(...)`，
+		// 结果运行时提示"remote.path 不可用"——remote 服务里根本没有 path 命名空间。
+		// 真正的调用面在 **session 作用域**：
+		//     ctx.remote.session.openWorkspacePath({ path, action })   → { ok }
+		//     ctx.remote.session.canOpenWorkspacePath()                → { ok, value }
+		// 且 inject 里必须同时声明 "remote" 与 "remote.session"。
 		//
 		// 为什么不用 /api/file：那条路由是给 <img> 预览用的，
-		// 直接把路径塞进 window.open 只会让浏览器下载或显示乱码，
-		// 起不到"用系统默认程序打开"的效果。
+		// 直接把路径塞进 window.open 只会让浏览器下载或显示乱码。
 		//
-		// 三层降级：
-		//   1. ctx.remote 的 path.open（桌面端最佳，能调起系统关联程序）
-		//   2. 退化为 path.reveal（在资源管理器里选中该文件）
-		//   3. 都没有 → 提示用户（不静默失败）
+		// 降级链：
+		//   1. openWorkspacePath({ path })            → 系统默认程序打开
+		//   2. 失败时 openWorkspacePath({ path, action: 'reveal' }) → 文件管理器中定位
+		//   3. 都失败 → toast 明确提示（不静默吞掉）
 
 		/** 保存 apply 时拿到的 ctx，供打开文件用。 */
 		let chatCtxRef = null
@@ -281,44 +285,46 @@
 		 * 用系统默认程序打开一个绝对路径。
 		 * @param {string} p 绝对路径
 		 * @param {'open'|'reveal'} action 打开 / 在文件管理器中显示
-		 * @returns {Promise<boolean>} 是否成功发起
+		 * @returns {Promise<boolean>} 是否成功
 		 */
 		async function openPathInSystem(p, action) {
 			if (typeof p !== 'string' || p === '') return false
 			const ctx = chatCtxRef
-			const remote = ctx !== null && ctx !== void 0 && typeof ctx.get === 'function' ? ctx.get('remote') : null
-			if (remote === null || remote === void 0) {
+			if (ctx === null || ctx === void 0 || typeof ctx.get !== 'function') {
+				announce('无法打开：插件未就绪')
+				return false
+			}
+			// 正确的命名空间是 remote.session（不是 remote.path）。
+			let ns = null
+			try { ns = ctx.get('remote.session') } catch (err) { ns = null }
+			if (ns === null || ns === void 0 || typeof ns.openWorkspacePath !== 'function') {
 				announce('无法打开：当前环境不支持（需要桌面端）')
 				return false
 			}
-			const act = action === 'reveal' ? 'reveal' : 'open'
-			try {
-				// remote 命名空间的方法形如 path.open({ path, action })
-				const pathNs = remote.path
-				if (pathNs === null || pathNs === void 0) {
-					announce('无法打开：remote.path 不可用')
-					return false
-				}
-				const fn = act === 'reveal' ? pathNs.reveal : pathNs.open
-				if (typeof fn !== 'function') {
-					announce('无法打开：remote.path.' + act + ' 不可用')
-					return false
-				}
-				await fn.call(pathNs, { path: p, action: act })
-				return true
-			} catch (err) {
-				// 打开失败时退回"在文件管理器中显示"，多数情况下仍能满足用户。
+			const wantReveal = action === 'reveal'
+			// 第一次按用户意图调用；失败再退化为 reveal。
+			const attempts = wantReveal
+				? [{ path: p, action: 'reveal' }]
+				: [{ path: p }, { path: p, action: 'reveal' }]
+			let lastErr = null
+			for (const req of attempts) {
 				try {
-					const pathNs = remote.path
-					if (pathNs !== null && pathNs !== void 0 && typeof pathNs.reveal === 'function') {
-						await pathNs.reveal.call(pathNs, { path: p, action: 'reveal' })
-						return true
+					const res = await ns.openWorkspacePath(req)
+					// 官方签名返回 { ok: boolean }；ok 为 false 表示宿主拒绝。
+					if (res !== null && res !== void 0 && typeof res === 'object' && 'ok' in res) {
+						if (res.ok === true) return true
+						continue
 					}
-				} catch (err2) { /* 落到下面的提示 */ }
-				announce('打开失败：' + (err && err.message ? err.message : String(err)))
-				return false
+					// 某些版本可能直接 resolve 而不返回 ok，视为成功。
+					return true
+				} catch (err) {
+					lastErr = err
+				}
 			}
+			announce('打开失败：' + (lastErr && lastErr.message ? lastErr.message : '系统未响应'))
+			return false
 		}
+
 
 		// 宿主文件服务 URL：与 dsh AssistantMarkdown.localPathMediaUrl 同机制
 		function imageUrlFor(path) {

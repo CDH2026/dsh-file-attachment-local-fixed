@@ -8,9 +8,12 @@
 			"conversation",
 			"sessions",
 			"locale",
-			// 用于聊天区 chip 的「用系统程序打开文件」：ctx.remote 的 path.open / path.reveal，
+			// 用于聊天区 chip 的「用系统程序打开文件」：ctx.remote.session.openWorkspacePath，
 			// 与官方 @deepseek-ai/dsh-client-ui-open-in-app 同一套远程能力。
-			"remote"
+			"remote",
+			// session 作用域的远程命名空间：openWorkspacePath / canOpenWorkspacePath 都在这里，
+			// 不在 remote.path 上（踩过坑，见 HANDOFF §7）。
+			"remote.session"
 		]
 
 		// ---- 模块级状态：document 监听器 / dock 槽（同步桥）/ overlay 槽（toast）共享 ----
