@@ -38,8 +38,48 @@
 			}
 			return null
 		}
-		function attachFile(entry) { attached.set(entry.id, entry); emitAttached() }
+		function attachFile(entry) {
+			// 上传状态：'uploading' | 'ready' | 'failed'
+			// 用占位机制后，卡片在上传开始前就存在，因此必须能表达"内容还没到位"。
+			if (entry.status === void 0) entry.status = 'ready'
+			if (entry.seen === void 0) entry.seen = false
+			if (entry.misses === void 0) entry.misses = 0
+			attached.set(entry.id, entry)
+			emitAttached()
+		}
 		function detachFile(id) { if (attached.delete(id)) emitAttached() }
+		/** 改一条附件的上传状态并触发重渲染。 */
+		function setEntryStatus(id, status, extra) {
+			const e = attached.get(id)
+			if (e === void 0) return
+			e.status = status
+			if (extra !== void 0 && extra !== null && typeof extra === 'object') {
+				for (const k of Object.keys(extra)) e[k] = extra[k]
+			}
+			emitAttached()
+		}
+		/**
+		 * 失败重试表：entryId -> 重新执行上传的函数。
+		 *
+		 * 上传失败时卡片保留（状态 failed），用户点卡片上的重试按钮即可再跑一次。
+		 * 重试不需要用户重新拖文件——原始 File/Blob 还被这个闭包持有。
+		 */
+		const retryHandlers = new Map()
+
+		/**
+		 * 重试一条上传失败的附件。
+		 *
+		 * 卡片一直保留着原始 File（在 retryHandlers 的闭包里），所以重试
+		 * 不需要用户重新拖一遍文件；chip 和路径也都没变，重试成功即可直接可用。
+		 */
+		function retryEntry(e) {
+			if (e === null || e === void 0) return
+			const fn = retryHandlers.get(e.id)
+			if (typeof fn !== 'function') { announce('无法重试，请重新添加'); return }
+			setEntryStatus(e.id, 'uploading', { error: null })
+			void fn()
+		}
+
 
 		/**
 		 * 判定一个路径是否是插件保存的副本（可回收）。
@@ -299,15 +339,19 @@
 			}
 		}
 
-		// ---- 宿主保存调用：fetch POST 宿主 webServer 路由----
-		async function saveFileToHost(fileName, b64, sessionId) {
+		// ---- 宿主调用：统一走 postJson 解 { ok, value } 信封 ----
+		/**
+		 * POST 一个 JSON 请求并解包 { ok, value } 信封。
+		 * 所有宿主调用共用这一条路径，保证错误文案一致。
+		 */
+		async function postJson(url, payload) {
 			if (typeof fetch !== 'function') throw new Error('当前环境无 fetch，无法上传')
 			let response
 			try {
-				response = await fetch('/dsh-file-attachment/save', {
+				response = await fetch(url, {
 					method: 'POST',
 					headers: { 'content-type': 'application/json' },
-					body: JSON.stringify({ name: fileName, data: b64, sessionId: sessionId }),
+					body: JSON.stringify(payload),
 				})
 			} catch (err) {
 				throw new Error('无法连接宿主上传服务（网络错误）')
@@ -320,10 +364,31 @@
 			}
 			const record = envelope !== null && typeof envelope === 'object' ? envelope : null
 			if (record !== null && record.ok === true && record.value !== null && typeof record.value === 'object') {
-				const value = record.value
-				if (typeof value.path === 'string' && value.path !== '') return value
-				throw new Error('宿主保存返回缺少 path')
+				return record.value
 			}
-			const errMsg = record !== null && typeof record.error === 'string' && record.error !== '' ? record.error : '宿主保存失败（HTTP ' + response.status + '）'
+			const errMsg = record !== null && typeof record.error === 'string' && record.error !== '' ? record.error : '宿主请求失败（HTTP ' + response.status + '）'
 			throw new Error(errMsg)
+		}
+		// 一次性保存（保留给不经过占位的老路径 / 小文件）
+		async function saveFileToHost(fileName, b64, sessionId) {
+			const value = await postJson('/dsh-file-attachment/save', { name: fileName, data: b64, sessionId })
+			if (typeof value.path !== 'string' || value.path === '') throw new Error('宿主保存返回缺少 path')
+			return value
+		}
+		/**
+		 * 预留一个空文件占位，立刻拿到可 @引用 的路径。
+		 *
+		 * 拷贝模式下的上传分两步：先 reserve 拿路径（毫秒级），插 chip 建卡片，
+		 * 再后台 fill 写入真实内容。这样"上传耗时"与"草稿绑定"解耦：
+		 * 上传期间用户改草稿/发送/全选删除，都不会让已开始的这条上传变成孤儿。
+		 */
+		async function reserveFileOnHost(fileName, sessionId) {
+			return postJson('/dsh-file-attachment/reserve', { name: fileName, sessionId })
+		}
+		/**
+		 * 把内容填进预留的占位路径。
+		 * @returns {Promise<object>} { path, size, filled } 或 { path, missing: true }
+		 */
+		async function fillFileOnHost(path, b64, sessionId) {
+			return postJson('/dsh-file-attachment/fill', { path, data: b64, sessionId })
 		}

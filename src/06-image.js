@@ -470,113 +470,47 @@
 			let inserted = 0
 			let failed = 0
 			let duplicate = 0
+			
+			// 占位式上传（拷贝模式）：每个文件先在宿主建一个空文件占位，
+			// 立刻拿到可 @引用 的路径 → 马上插 chip + 建卡片 → 后台再填内容。
+			//
+			// 这样做的意义（用户报的两个问题都源于此）：
+			//   1) 上传耗时与草稿绑定解耦 —— 上传期间用户全选删除/改草稿/发送，
+			//      都不会让"已经开始的上传"变成无主孤儿（以前 chip 是在上传完成后才插的）。
+			//   2) 失败可以就地重试 —— 卡片已经存在且持有原始 File，
+			//      点卡片上的重试按钮再跑一次 fill 即可，不必让用户重新拖一遍。
 			for (let i = 0; i < pending.length; i++) {
 				const it = pending[i]
 				try {
-					if (it.isImage) {
-						// 图片：落盘前等比缩小（宽或高任一边 >MAX_DIM 才处理；GIF 原样保动画），
-						// 再走 @路径 纯文本 + 附件条登记（方案 B：不触发 dsh 的 image 能力检查）
-						const sized = await downscaleImage(it.file, MAX_DIM)
-						const data = sized.data
-						const name = sized.name
-						if (data === null || typeof data.size !== 'number' || data.size === 0) throw new Error('size')
-						if (data.size > MAX_BYTES) throw new Error('size')
-						const buf = await data.arrayBuffer()
-						const b64 = bytesToBase64(new Uint8Array(buf))
-						if (typeof console !== 'undefined' && console.log) console.log('[dsh-file-attachment] before saveFileToHost', { name, b64len: b64.length })
-						const res = await saveFileToHost(baseName, b64, bridge.sessionId)
-						if (typeof console !== 'undefined' && console.log) console.log('[dsh-file-attachment] saved', res.path)
-						// 图片去重与文档同规则：同一路径（宿主去重复用的同一份副本，
-						// 或零拷贝下的同一原图）已经在卡片里 → 不再建第二张卡。
-						if (findAttachedByPath(res.path, bridge.sessionId) !== null) { duplicate += 1; continue }
-						const m = formatMention(res.path, false)
-						const clipboardText = m !== undefined ? m : '@' + res.path
-						// 文件条缩略图：data URL（图片已读入内存（buf），直接用 b64 组装，不重复读文件/不用 FileReader）
-						const mime = data.type && data.type !== '' ? data.type : 'application/octet-stream'
-						const thumbUrl = 'data:' + mime + ';base64,' + b64
-						// 每次插入前重取 snapshot（draftRev 随插入递增，span 取当前末尾）
-						const snap = readShellSnapshot(shell)
-						// 前导分隔空格：聊天记录对 @引用 的 file-chip 渲染（projectUserText）
-						// 要求 @ 前是行首或空白；纯文本 @路径 也遵循同样边界。
-						// 草稿末尾紧贴文字时先补一格，否则发送后聊天记录显示裸 @路径。
-						if (snap !== void 0 && typeof snap.draft === 'string' && snap.draft !== ''
-							&& !isSpace(snap.draft.charCodeAt(snap.draft.length - 1))) {
-							const leadSpan = { draftRev: snap.draftRev, start: snap.draft.length, end: snap.draft.length }
-							if (typeof shell.insertText === 'function') {
-								try { shell.insertText(' ', leadSpan) } catch (err) { /* 忽略：补空格失败不阻塞插入 */ }
-							} else if (typeof shell.setDraft === 'function') {
-								try { shell.setDraft(snap.draft + ' ') } catch (err) { /* 忽略 */ }
-							}
-						}
-						// 补空格会递增 draftRev，重新取快照后再定插入 span。
-						// 关键：insertText 的 span 是 detect 坐标（编辑器实际节点坐标），
-						// draft.length 是投影坐标，纯文本机下两者一致；仍优先 shell.caretSpan()
-						// 拿 detect 坐标（有光标返回光标处，否则返回文档末尾），与历史行为对齐。
-						const snap2 = readShellSnapshot(shell)
-						let span
-						if (typeof shell.caretSpan === 'function') {
-							try {
-								const cs = shell.caretSpan()
-								span = { draftRev: snap2.draftRev, start: cs.start, end: cs.end }
-							} catch (err) {
-								span = { draftRev: snap2.draftRev, start: snap2.draft.length, end: snap2.draft.length }
-							}
-						} else {
-							span = { draftRev: snap2.draftRev, start: snap2.draft.length, end: snap2.draft.length }
-						}
-						// chip 插入：label=短文件名（显示用），clipboardText=@完整路径（发送用）
-						const okInsert = shell.insertReference({ source: 'reference', ref: clipboardText, label: label, appearance: 'file', clipboardText: clipboardText }, span)
-						if (typeof console !== 'undefined' && console.log) console.log('[dsh-file-attachment] image insertReference result', { ok: okInsert, span, name, clipboardText, draftRev: snap2.draftRev })
-						if (okInsert) {
-							inserted += 1
-							// 登记到附件条（图片：data URL 缩略图 + 点击打开；发送后随 @引用 清空）
-							attachFile({ id: 'fa' + (++faSeq), name, path: res.path, isImage: true, url: thumbUrl, size: data.size, sessionId: bridge.sessionId })
-						} else failed += 1
-						continue
-					}
-					// 文档：零拷贝或落盘 → @路径 引用 + 附件条登记
-					const data = it.file
+					const isImg = it.isImage === true
+					// 显示名：平铺自目录的文件 name 形如 "src/index.md"，
+					// 卡片 label 保留相对路径（用户能分辨来源），落盘用 basename。
 					const name = it.name
-					// 平铺自目录的文件，name 形如 "src/index.md"：
-					// 落盘用 basename（工作区里不该出现嵌套路径），卡片显示保留相对路径。
-					const baseName = relBaseName(name)
-					const label = name
-					// 去重 1（零拷贝与拷贝共用）：同一路径已在卡片里 → 不再建卡、不再插重复 chip。
-					// 零拷贝引用的就是原文件路径，路径相同即同一个文件；拷贝模式下宿主按
-					// sha256+文件名去重后也会返回同一路径，于是这里同样命中。
-					const preDedupe = it.localPath !== undefined && it.localPath !== null
-						? findAttachedByPath(it.localPath, bridge.sessionId)
-						: null
-					if (preDedupe !== null) { duplicate += 1; continue }
-
-					// 零拷贝：桌面端且配置为 zero-copy、且该文件有真实路径时，直接引用原路径。
-					// 省掉 read→base64→POST→write 四步，大文件与并发场景收益最大。
+					const baseName = isImg ? name : relBaseName(name)
+					// 去重（仅文档）：零拷贝引用的原路径若已在卡片里，直接跳过。
+					if (!isImg && typeof it.localPath === 'string' && it.localPath !== ''
+						&& findAttachedByPath(it.localPath, bridge.sessionId) !== null) { duplicate += 1; continue }
+					
+					// 零拷贝：桌面端 + 配置为 zero-copy + 有真实路径 → 直接用原路径，不走占位。
 					const useZeroCopy = attachMode === 'zero-copy' && typeof it.localPath === 'string' && it.localPath !== ''
 					let savedPath = null
+					let entryId = null
 					if (useZeroCopy) {
 						savedPath = it.localPath
 					} else {
-						if (data === null || typeof data.size !== 'number' || data.size === 0) throw new Error('size')
-						if (data.size > MAX_BYTES) throw new Error('size')
-						const buf = await data.arrayBuffer()
-						const b64 = bytesToBase64(new Uint8Array(buf))
-						const res = await saveFileToHost(name, b64, bridge.sessionId)
-						savedPath = res.path
+						// 1) 预留占位：毫秒级返回，拿到最终路径。
+						const reserved = await reserveFileOnHost(baseName, bridge.sessionId)
+						if (typeof reserved.path !== 'string' || reserved.path === '') throw new Error('占位返回缺少 path')
+						savedPath = reserved.path
+						// 占位也可能是重复的（同名同内容并发上传）→ 命中已有卡片则放弃这条。
+						if (findAttachedByPath(savedPath, bridge.sessionId) !== null) { duplicate += 1; continue }
 					}
-					// 去重 2（拷贝模式关键路径）：宿主返回的路径如果已经在卡片里，
-					// 说明这次保存命中宿主的内容去重索引（sha256+文件名），复用同一副本。
-					// 此时不能再建第二张卡片——否则一个文件会显示成两张卡，删其中一张还会
-					// 把另一张的 @路径 变成死链。
-					const postDedupe = findAttachedByPath(savedPath, bridge.sessionId)
-					if (postDedupe !== null) { duplicate += 1; continue }
+					
+					// 2) 立刻插 chip + 建卡片：此刻内容可能还没到，卡片先以"上传中"出现。
 					const m = formatMention(savedPath, false)
 					const clipboardText = m !== undefined ? m : '@' + savedPath
-					// 每次插入前重取 snapshot（draftRev 随插入递增，span 取当前末尾）
 					const snap = readShellSnapshot(shell)
-					// 前导分隔空格：聊天记录对 @引用 的 file-chip 渲染（projectUserText）
-					// 要求 @ 前是行首或空白；纯文本 @路径 也遵循同样边界。
-					// 草稿末尾紧贴文字时先补一格，否则发送后聊天记录显示裸 @路径
-					//（旧版 insertTextAtCaret 的 padStart 同款保底）。
+					// 前导分隔空格：聊天记录 @引用 渲染要求 @ 前是行首或空白。
 					if (snap !== void 0 && typeof snap.draft === 'string' && snap.draft !== ''
 						&& !isSpace(snap.draft.charCodeAt(snap.draft.length - 1))) {
 						const leadSpan = { draftRev: snap.draftRev, start: snap.draft.length, end: snap.draft.length }
@@ -586,8 +520,6 @@
 							try { shell.setDraft(snap.draft + ' ') } catch (err) { /* 忽略 */ }
 						}
 					}
-					// 补空格会递增 draftRev，重新取快照后再定插入 span。
-					// 与图片分支同理：insertText 的 span 须为 detect 坐标，优先 shell.caretSpan()。
 					const snap2 = readShellSnapshot(shell)
 					let span
 					if (typeof shell.caretSpan === 'function') {
@@ -600,16 +532,74 @@
 					} else {
 						span = { draftRev: snap2.draftRev, start: snap2.draft.length, end: snap2.draft.length }
 					}
-					// chip 插入：label=短文件名（显示用），clipboardText=@完整路径（发送用）
 					const okInsert = shell.insertReference({ source: 'reference', ref: clipboardText, label: name, appearance: 'file', clipboardText: clipboardText }, span)
-					if (okInsert) {
-						inserted += 1
-						// 登记到附件条（图片：data URL 缩略图；文档：类型图标；发送后随 @引用 清空）
-						attachFile({ id: 'fa' + (++faSeq), name: label, path: savedPath, isImage: false, url: null, size: data.size, sessionId: bridge.sessionId })
-					} else failed += 1
+					if (!okInsert) {
+						// chip 没插进去 → 这条上传没有主人，撤回占位避免留下孤儿。
+						if (!useZeroCopy) { try { requestRelease(savedPath, 'chip-insert-failed') } catch (err) { /* 忽略 */ } }
+						failed += 1
+						continue
+					}
+					inserted += 1
+					entryId = 'fa' + (++faSeq)
+					const uploading = !useZeroCopy
+					attachFile({
+						id: entryId,
+						name: isImg ? name : name,
+						path: savedPath,
+						isImage: isImg,
+						url: null,
+						size: isImg ? 0 : (it.file && typeof it.file.size === 'number' ? it.file.size : 0),
+						sessionId: bridge.sessionId,
+						status: uploading ? 'uploading' : 'ready',
+					})
+					
+					// 3) 后台填内容（不 await）：失败只改卡片状态，草稿里的 chip 不受影响。
+					if (useZeroCopy) continue
+					const fillOnce = async () => {
+						setEntryStatus(entryId, 'uploading')
+						try {
+							let bytes = null
+							let thumbB64 = null
+							let mime = it.file && it.file.type ? it.file.type : 'application/octet-stream'
+							if (isImg) {
+								// 图片先等比缩小（GIF 原样），再取字节。
+								const sized = await downscaleImage(it.file, MAX_DIM)
+								const data = sized.data
+								const nm = sized.name
+								if (data === null || typeof data.size !== 'number' || data.size === 0) throw new Error('文件为空')
+								if (data.size > MAX_BYTES) throw new Error('文件超过上限')
+								const buf = await data.arrayBuffer()
+								bytes = new Uint8Array(buf)
+								thumbB64 = bytesToBase64(bytes)
+								mime = data.type && data.type !== '' ? data.type : mime
+								if (nm && nm !== name) { /* 缩小后扩展名可能变，这里沿用原路径不改名 */ }
+							} else {
+								if (it.file === null || typeof it.file.size !== 'number' || it.file.size === 0) throw new Error('文件为空')
+								if (it.file.size > MAX_BYTES) throw new Error('文件超过上限')
+								const buf = await it.file.arrayBuffer()
+								bytes = new Uint8Array(buf)
+							}
+							const res = await fillFileOnHost(savedPath, bytesToBase64(bytes), bridge.sessionId)
+							if (res && res.missing === true) {
+								// 占位已被回收（用户叉掉卡片）→ 这条上传作废，不必重试。
+								detachFile(entryId)
+								return
+							}
+							setEntryStatus(entryId, 'ready', {
+								size: typeof res.size === 'number' && res.size > 0 ? res.size : (bytes ? bytes.length : 0),
+								url: isImg && thumbB64 !== null ? ('data:' + mime + ';base64,' + thumbB64) : null,
+							})
+							retryHandlers.delete(entryId)
+						} catch (err) {
+							setEntryStatus(entryId, 'failed', { error: err && err.message ? err.message : String(err) })
+							retryHandlers.set(entryId, fillOnce)
+							if (typeof console !== 'undefined' && console.warn) console.warn('[dsh-file-attachment] fill failed', name, err)
+						}
+					}
+					void fillOnce()
 				} catch (err) {
 					failed += 1
-					if (typeof console !== 'undefined' && console.error) console.error('[dsh-file-attachment] item failed', { name: it && it.name, isImage: it && it.isImage, error: err instanceof Error ? (err.message + '\n' + (err.stack || '')) : String(err) })
+					if (typeof console !== 'undefined' && console.error) console.error('[dsh-file-attachment] item failed', { name: it && it.name, error: err instanceof Error ? (err.message + '\n' + (err.stack || '')) : String(err) })
 				}
 			}
 			// 成功路径**一律不弹提示**：卡片出现在附件条上就是最好的确认，

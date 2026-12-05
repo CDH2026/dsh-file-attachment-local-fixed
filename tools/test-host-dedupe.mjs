@@ -40,6 +40,11 @@ const NEEDED = [
   'function dropIndexForPath(',
   'async function handleRelease(',
   'async function handleSave(',
+  'const PENDING_SUFFIX',
+  'function pendingMarkerOf(',
+  'async function handleReserve(',
+  'async function handleFill(',
+  'async function handlePendingState(',
 ]
 
 function extract(startsWith) {
@@ -73,8 +78,8 @@ const pathMod = await import('node:path')
 const osMod = await import('node:os')
 const factory = new Function(
   'createHash', 'access', 'mkdir', 'readFile', 'stat', 'unlink', 'writeFile',
-  'join', 'resolve', 'sep',
-  body + '\nreturn { handleSave, handleRelease, ATTACHMENT_DIR, saveIndex, refCounts }',
+  'join', 'resolve', 'sep', 'basename',
+  body + '\nreturn { handleSave, handleRelease, ATTACHMENT_DIR, saveIndex, refCounts, handleReserve, handleFill, handlePendingState }',
 )
 const api = factory(
   (await import('node:crypto')).createHash,
@@ -87,6 +92,7 @@ const api = factory(
   pathMod.join,
   pathMod.resolve,
   pathMod.sep,
+  pathMod.basename,
 )
 
 let failed = 0
@@ -192,6 +198,37 @@ await check('release 拒绝附件目录之外的路径', async () => {
   const res = await api.handleRelease(A, outside, { refs: 0 })
   assert.equal(res.removed, false)
   assert.equal(await readFile(outside, 'utf8'), 'nope')
+})
+
+await check('reserve 立即返回路径 + 空文件 + pending 标记', async () => {
+  const r = await api.handleReserve(A, { name: 'big.bin' })
+  assert.ok(r.path !== '', '必须返回路径')
+  assert.equal(r.pending, true)
+  assert.equal((await readFile(r.path)).length, 0, '占位必须是空文件')
+  const st = await api.handlePendingState(A, [r.path])
+  assert.deepEqual(st.pending, [r.path], 'pending 标记必须存在')
+})
+
+await check('fill 写入内容并清除 pending 标记', async () => {
+  const r = await api.handleReserve(A, { name: 'filled.bin' })
+  const res = await api.handleFill(A, { path: r.path, data: b64('真实内容') })
+  assert.equal(res.filled, true)
+  assert.equal(await readFile(r.path, 'utf8'), '真实内容')
+  const st = await api.handlePendingState(A, [r.path])
+  assert.deepEqual(st.pending, [], 'fill 后 pending 必须清除')
+})
+
+await check('占位被回收后 fill 返回 missing，不报错', async () => {
+  const r = await api.handleReserve(A, { name: 'gone.bin' })
+  await api.handleRelease(A, r.path, { refs: 0 })
+  const res = await api.handleFill(A, { path: r.path, data: b64('x') })
+  assert.equal(res.missing, true, '占位已被删时填内容应返回 missing 而不是抛错')
+})
+
+await check('reserve 同名并发不抢同一路径', async () => {
+  const r1 = await api.handleReserve(A, { name: 'conc.bin' })
+  const r2 = await api.handleReserve(A, { name: 'conc.bin' })
+  assert.notEqual(r1.path, r2.path, '同名占位必须各自独立，否则两个上传互相覆盖')
 })
 
 for (const dir of roots) await rm(dir, { recursive: true, force: true })

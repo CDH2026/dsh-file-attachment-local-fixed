@@ -141,6 +141,41 @@
 				},
 			})
 		}
+		// 上传中：小转圈。纯 CSS 动画，不引入额外依赖。
+		function FaSpinner() {
+			return react.createElement('span', {
+				className: 'dfa-spinner',
+				'aria-label': '上传中',
+				style: {
+					width: '14px', height: '14px', flex: 'none',
+					border: '2px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.12))',
+					borderTopColor: 'var(--dsw-alias-state-business-primary, #4d6bfe)',
+					borderRadius: '50%',
+					animation: 'dfa-spin 0.8s linear infinite',
+					display: 'inline-block',
+				},
+			})
+		}
+		// 重试按钮：上传失败时替代 ×，点它重新执行一次 fill。
+		function FaRetryButton(props) {
+			const fn = props !== null && props !== void 0 && typeof props.onClick === 'function' ? props.onClick : () => {}
+			return react.createElement('button', {
+				type: 'button', className: 'dfa-retry', title: '重试上传', 'aria-label': '重试上传',
+				onClick: (ev) => {
+					if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation()
+					fn()
+				},
+				style: {
+					position: 'absolute', top: '6px', right: '6px', zIndex: 1,
+					width: '20px', height: '20px', padding: 0,
+					borderRadius: '50%', border: 'none', cursor: 'pointer',
+					background: 'var(--dsw-alias-state-error-primary, #e5484d)',
+					color: '#fff', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+				},
+			}, react.createElement('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
+				react.createElement('path', { d: 'M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7', stroke: 'currentColor', strokeWidth: '2.2', strokeLinecap: 'round', strokeLinejoin: 'round' }),
+			))
+		}
 		// 官方移除按钮：18px 圆形，悬停卡片时出现（CSS 控制），触摸设备常显
 		//
 		// 只接受**真实用户点击**（ev.isTrusted）。历史上审计日志出现过 reason=card-x
@@ -388,14 +423,22 @@
 						)
 					}
 					const ext = String(fileExt(e.name) || '').toUpperCase().slice(0, 8)
-					const meta = [ext, faSizeText(e.size)].filter(Boolean).join(' ')
-					return react.createElement('div', { key: e.id, className: 'dfa-card', title: e.name },
+					const uploading = e.status === 'uploading'
+					const failedState = e.status === 'failed'
+					const meta = [ext, uploading ? '上传中…' : faSizeText(e.size)].filter(Boolean).join(' ')
+					const cardStyle = { flex: '0 0 240px' }
+					if (uploading) cardStyle.opacity = '0.7'
+					if (failedState) { cardStyle.borderColor = 'var(--dsw-alias-state-error-primary, #e5484d)'; cardStyle.background = 'rgba(229,72,77,0.06)' }
+					const titleText = failedState ? (e.error ? e.name + '\n上传失败：' + e.error : e.name + '\n上传失败，点击重试') : e.name
+					return react.createElement('div', { key: e.id, className: 'dfa-card', title: titleText, style: cardStyle },
 						react.createElement('span', { className: 'dfa-icon', 'aria-hidden': true }, FaFileIcon(e.name)),
 						react.createElement('span', { className: 'dfa-body' },
-							react.createElement('span', { className: 'dfa-name' }, e.name),
-							react.createElement('span', { className: 'dfa-meta' }, meta),
+											react.createElement('span', { className: 'dfa-name' }, e.name),
+											react.createElement('span', { className: 'dfa-meta', style: failedState ? { color: 'var(--dsw-alias-state-error-primary, #e5484d)' } : null }, failedState ? '上传失败 · 点击重试' : meta),
 						),
-						FaRemoveButton(onRemove),
+						// 上传中显示一个转圈圈；失败显示重试按钮（整卡也可点重试）。
+						uploading ? react.createElement(FaSpinner, null) : null,
+						failedState ? react.createElement(FaRetryButton, { onClick: () => retryEntry(e) }) : FaRemoveButton(onRemove),
 					)
 				}),
 			)

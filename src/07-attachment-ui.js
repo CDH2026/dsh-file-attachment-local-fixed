@@ -30,6 +30,7 @@
 			+ '.dfa-item:hover .dfa-remove,.dfa-card:hover .dfa-remove,.dfa-remove:focus-visible{opacity:1}'
 			+ '@media (pointer:coarse){.dfa-remove{opacity:1}}'
 			+ '@media (prefers-reduced-motion:reduce){.dfa-remove{transition:none}}'
+			+ '@keyframes dfa-spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}'
 			+ '.dfa-card:hover .dfa-name,.dfa-card:focus-within .dfa-name{padding-right:18px}'
 			// 图标缺失时的备选徽标：透明背景 + 淡蓝色扩展名文字；
 			// 系统深色模式下换成另一种蓝，保证深底上仍有对比度。
