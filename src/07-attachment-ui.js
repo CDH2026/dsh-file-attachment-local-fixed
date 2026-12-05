@@ -33,6 +33,10 @@
 			+ '.dfa-card:hover .dfa-name,.dfa-card:focus-within .dfa-name{padding-right:18px}'
 			// 图标缺失时的备选徽标：透明背景 + 淡蓝色扩展名文字；
 			// 系统深色模式下换成另一种蓝，保证深底上仍有对比度。
+			// 文本卡片：可点击注入内容，悬停给反馈；操作提示用主题蓝强调。
+			+ '.dfa-text-card{cursor:pointer}'
+			+ '.dfa-text-card:hover{background:var(--dsw-alias-interactive-bg-hover,#2631480f)}'
+			+ '.dfa-meta-action{color:var(--dsw-alias-state-business-primary,#4d6bfe)}'
 			+ '.dfa-fallback{color:var(--dfa-fallback-fg,#4a86e8)}'
 			+ '@media (prefers-color-scheme:dark){.dfa-fallback{color:var(--dfa-fallback-fg-dark,#5b9bf8)}}'
 		// 幂等注入：同一 profile 内多次加载只留一个 style 节点（官方同款 data-plugin-css 去重）。

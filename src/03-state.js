@@ -25,6 +25,9 @@
 		let noticeTimer = null
 		const NOTICE_MS = 4000
 		const MAX_BYTES = 50 * 1024 * 1024
+		// 粘贴文本超过该长度才转成文本卡片；短文本保持原生粘贴，不做任何包装。
+		// 2000 字符约等于一屏半，比它短的内容直接贴进输入框更顺手。
+		const PASTE_TEXT_THRESHOLD = 2000
 		const MAX_DIM = 640 // 图片缩放：宽或高任一边 >640 时等比缩小（GIF 例外，原样保动画）
 		// 上传不限制扩展名：任何类型（文档/代码/配置/视频/音频/压缩包…）都可以拖入。
 		// 历史上这里是「文档/代码/配置」三张白名单，现已取消——图标库覆盖 1393 种扩展名，
@@ -37,6 +40,9 @@
 		const VARIANT_LABELS = { default: '默认', light: '浅色', highContrast: '高对比度' }
 		let iconVariantId = 'default'
 		let iconBindings = { ext: {}, name: {} }
+		// 落盘方式：'zero-copy'（桌面端直接引用原路径，默认）| 'copy'（复制进工作区）。
+		// 浏览器端、剪贴板内容、合成 File 没有真实路径，一律走 copy；该值只对桌面端生效。
+		let attachMode = 'zero-copy'
 		let acceptString = '*/*' // 文件选择器 <input accept>；不按扩展名过滤
 		function buildAccept() {
 			// 不限类型：文件选择器展示全部文件。

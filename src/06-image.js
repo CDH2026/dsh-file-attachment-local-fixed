@@ -246,7 +246,10 @@
 				const isDir = !!(entry && entry.isDirectory)
 				let name = file.name
 				if (name === '' && typeof raw === 'string') { const seg = lastSegment(raw); if (seg !== '') name = seg }
-				docs.push({ path: resolveDropPath(raw), name, isDir, file })
+				// 桌面端优先取真实绝对路径：既用于显示，也用于零拷贝引用。
+				// webUtils.getPathForFile 对剪贴板/合成 File 返回空，属正常情况。
+				const hostPath = isDir ? null : hostPathOf(file)
+				docs.push({ path: resolveDropPath(raw), localPath: hostPath, name, isDir, file })
 			}
 
 			// 无输入桥（hero/blank 未就绪）：纯图片交原生图片路径保留行为；含文档则提示不可用
@@ -286,9 +289,12 @@
 			const items = []
 			for (let i = 0; i < docs.length; i++) {
 				const d = docs[i]
-				items.push({ file: d.file, name: d.name, isImage: false, isDir: d.isDir })
+				items.push({ file: d.file, name: d.name, isImage: false, isDir: d.isDir, localPath: d.localPath || null })
 			}
-			for (let i = 0; i < images.length; i++) items.push({ file: images[i], name: images[i].name, isImage: true, isDir: false })
+			for (let i = 0; i < images.length; i++) {
+				const f = images[i]
+				items.push({ file: f, name: f.name, isImage: true, isDir: false, localPath: hostPathOf(f) })
+			}
 			const pending = []
 			let dirRejected = 0
 			// 不再按扩展名过滤：目录仍然拒绝（浏览器无法可靠枚举），其余一律接受，
@@ -365,16 +371,25 @@
 						} else failed += 1
 						continue
 					}
-					// 文档：原样落盘 → @路径 纯文本 + 附件条登记
+					// 文档：零拷贝或落盘 → @路径 引用 + 附件条登记
 					const data = it.file
 					const name = it.name
-					if (data === null || typeof data.size !== 'number' || data.size === 0) throw new Error('size')
-					if (data.size > MAX_BYTES) throw new Error('size')
-					const buf = await data.arrayBuffer()
-					const b64 = bytesToBase64(new Uint8Array(buf))
-					const res = await saveFileToHost(name, b64, bridge.sessionId)
-					const m = formatMention(res.path, false)
-					const clipboardText = m !== undefined ? m : '@' + res.path
+					// 零拷贝：桌面端且配置为 zero-copy、且该文件有真实路径时，直接引用原路径。
+					// 省掉 read→base64→POST→write 四步，大文件与并发场景收益最大。
+					const useZeroCopy = attachMode === 'zero-copy' && typeof it.localPath === 'string' && it.localPath !== ''
+					let savedPath = null
+					if (useZeroCopy) {
+						savedPath = it.localPath
+					} else {
+						if (data === null || typeof data.size !== 'number' || data.size === 0) throw new Error('size')
+						if (data.size > MAX_BYTES) throw new Error('size')
+						const buf = await data.arrayBuffer()
+						const b64 = bytesToBase64(new Uint8Array(buf))
+						const res = await saveFileToHost(name, b64, bridge.sessionId)
+						savedPath = res.path
+					}
+					const m = formatMention(savedPath, false)
+					const clipboardText = m !== undefined ? m : '@' + savedPath
 					// 每次插入前重取 snapshot（draftRev 随插入递增，span 取当前末尾）
 					const snap = readShellSnapshot(shell)
 					// 前导分隔空格：聊天记录对 @引用 的 file-chip 渲染（projectUserText）
@@ -409,7 +424,7 @@
 					if (okInsert) {
 						inserted += 1
 						// 登记到附件条（图片：data URL 缩略图；文档：类型图标；发送后随 @引用 清空）
-						attachFile({ id: 'fa' + (++faSeq), name, path: res.path, isImage: false, url: null, size: data.size, sessionId: bridge.sessionId })
+						attachFile({ id: 'fa' + (++faSeq), name, path: savedPath, isImage: false, url: null, size: data.size, sessionId: bridge.sessionId })
 					} else failed += 1
 				} catch (err) {
 					failed += 1
@@ -446,7 +461,45 @@
 				handleFilesEvent(e, files, cd.items, 'paste')
 				return
 			}
-			// 纯文本：不干预，走原生行为
+			// 大段纯文本：超过阈值转成"文本卡片"，避免直接把几千行灌进输入框。
+			// 小段文本不干预，保持原生粘贴行为。
+			const text = typeof cd.getData === 'function' ? cd.getData('text/plain') : ''
+			if (typeof text !== 'string' || text.length < PASTE_TEXT_THRESHOLD) return
+			e.preventDefault()
+			e.stopImmediatePropagation()
+			void attachTextCard(text)
+		}
+		/**
+		 * 把一大段剪贴板文本挂成文本卡片。
+		 *
+		 * 与文件卡片的区别：不落盘、不插 @引用；点击卡片才把全文注入输入框
+		 * （另起一行），因此既能保留内容又不挤占当前输入。文件名仍按时间戳生成，
+		 * 便于用户之后需要时另存。
+		 *
+		 * @param {string} text 剪贴板纯文本
+		 */
+		async function attachTextCard(text) {
+			const name = '粘贴文本-' + pasteStamp() + '.txt'
+			// 文本卡片保存原文供注入；不写盘，也不需要释放。
+			attachFile({
+				id: 'fa' + (++faSeq),
+				name,
+				path: '',            // 无落盘路径：既不会被 @ 引用，也不会被回收
+				kind: 'text',
+				text,
+				isImage: false,
+				url: null,
+				size: text.length,
+				sessionId: bridge.sessionId,
+			})
+			announce('已作为文本卡片加入（' + Math.round(text.length / 1024) + ' KB）')
+		}
+		/** 生成 2026-12-05-1830 形式的时间戳，供文本卡片命名。 */
+		function pasteStamp() {
+			const d = new Date()
+			const p = (n) => String(n).padStart(2, '0')
+			return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
+				+ '-' + p(d.getHours()) + p(d.getMinutes())
 		}
 
 		// shell.overlay 槽：frame-wide 浮动层（官方定位：badge / toast / status pill）。

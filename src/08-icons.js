@@ -255,14 +255,71 @@
 			const rail = react.createElement('div', { className: 'dfa-rail', ref: railRef },
 				entries.map(e => {
 					const onRemove = () => {
-						// 先按 chip 精确清掉草稿中指向该文件的引用，再移除附件条条目
+						// 先按 chip 精确清掉草稿中指向该文件的引用
 						try { removeDraftRefs(e.path) } catch (err) { /* 忽略：引用清理失败不阻塞移除 */ }
+						// 顺序要求：先摘除条目，再回收。requestRelease 会遍历 attached
+						// 判断"是否还有其它条目共用同一路径"；若不先摘除自己，
+						// 该检查永远为真，回收永不触发。
 						detachFile(e.id)
+						try { requestRelease(e.path) } catch (err) { /* 忽略：回收失败不阻塞移除 */ }
 					}
 					if (e.isImage && e.url) {
+						// 缩略图点击放大：openLightbox 定义在后面的模块里，函数声明会提升，
+						// 调用时机（用户点击）远晚于模块求值，因此这里直接引用是安全的。
+						const openPreview = () => {
+							try { openLightbox(e.url, e.name) } catch (err) { /* 忽略：预览失败不影响附件条 */ }
+						}
 						return react.createElement('div', { key: e.id, className: 'dfa-item', title: e.name },
-							react.createElement('div', { className: 'dfa-thumb' },
-								react.createElement('img', { src: e.url, alt: e.name }),
+							react.createElement('div', {
+								className: 'dfa-thumb',
+								onClick: openPreview,
+								role: 'button',
+								tabIndex: 0,
+								'aria-label': '预览 ' + e.name,
+								onKeyDown: (ev) => {
+									if (ev && (ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); openPreview() }
+								},
+							},
+								react.createElement('img', { src: e.url, alt: e.name, draggable: false }),
+							),
+							FaRemoveButton(onRemove),
+						)
+					}
+					// 文本卡片：不落盘、不插引用，点击把全文另起一行注入输入框。
+					// meta 行显示操作提示与体积，让"点了会发生什么"一眼可见。
+					if (e.kind === 'text') {
+						const injectText = () => {
+							const shell = bridge.shell
+							if (shell === null || typeof shell.setDraft !== 'function') {
+								announce('输入框不可用')
+								return
+							}
+							try {
+								const snap = readShellSnapshot(shell)
+								const cur = snap && typeof snap.draft === 'string' ? snap.draft : ''
+								// 另起一行：当前草稿非空且不以换行结尾时补一个换行。
+								const lead = cur === '' || cur.endsWith('\n') ? '' : '\n'
+								shell.setDraft(cur + lead + e.text)
+								announce('已填入输入框')
+							} catch (err) {
+								announce('填入失败')
+							}
+						}
+						return react.createElement('div', {
+							key: e.id,
+							className: 'dfa-card dfa-text-card',
+							title: '点击把内容填入输入框',
+							onClick: injectText,
+							role: 'button',
+							tabIndex: 0,
+							onKeyDown: (ev) => {
+								if (ev && (ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); injectText() }
+							},
+						},
+							react.createElement('span', { className: 'dfa-icon', 'aria-hidden': true }, FaFileIcon(e.name)),
+							react.createElement('span', { className: 'dfa-body' },
+								react.createElement('span', { className: 'dfa-name' }, e.name),
+								react.createElement('span', { className: 'dfa-meta dfa-meta-action' }, '填入到输入框 · ' + faSizeText(e.size)),
 							),
 							FaRemoveButton(onRemove),
 						)

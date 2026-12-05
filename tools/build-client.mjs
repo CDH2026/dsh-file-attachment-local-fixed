@@ -44,7 +44,14 @@ const parts = fs.readdirSync(SRC)
 
 const bodies = parts.map((f) => {
   const raw = fs.readFileSync(path.join(SRC, f), 'utf8')
-  const lines = raw.split('\n')
+  // Parts may be authored as ES modules so they can be tested standalone;
+  // strip export keywords so the concatenated artifact stays a plain script.
+  const stripped = raw
+    .replace(/^export function /gm, 'function ')
+    .replace(/^export const /gm, 'const ')
+    .replace(/^export let /gm, 'let ')
+    .replace(/^export \{[^}]*\}\s*$/gm, '')
+  const lines = stripped.split('\n')
   let start = 0
   while (start < lines.length && (lines[start].startsWith('// ') || lines[start].trim() === '')) start++
   return lines.slice(start).join('\n').trimEnd()

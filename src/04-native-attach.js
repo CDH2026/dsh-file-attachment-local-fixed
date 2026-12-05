@@ -110,6 +110,9 @@
 			if (typeof src.iconTheme === 'string' && src.iconTheme !== '') iconThemeId = src.iconTheme
 			if (typeof src.iconVariant === 'string' && src.iconVariant !== '') iconVariantId = src.iconVariant
 			iconBindings = normalizeBindings(src.bindings)
+			// 落盘方式：桌面端可零拷贝；浏览器端强制拷贝（没有真实路径可取）。
+			attachMode = src.attachMode === 'copy' ? 'copy' : 'zero-copy'
+			if (!isDesktop()) attachMode = 'copy'
 			vlmCfg = normalizeVlmClient(src.vlm || src.mimo)
 			acceptString = buildAccept()
 			faProviderCache = null // 主题或变体变化后重建 provider

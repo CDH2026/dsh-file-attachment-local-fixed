@@ -6,6 +6,7 @@
 		// 预览直接调用适配器，因此换主题或换图标库时这一页无需改动。
 		function FaSettingsPage() {
 			const [themeId, setThemeId] = react.useState(iconThemeId)
+			const [mode, setMode] = react.useState(attachMode)
 			const [variantId, setVariantId] = react.useState(iconVariantId)
 			const [vlmBaseURL, setVlmBaseURL] = react.useState('')
 			const [vlmApiKey, setVlmApiKey] = react.useState('')
@@ -27,6 +28,7 @@
 				loadConfig().then(() => {
 					if (!live) return
 					setThemeId(iconThemeId)
+					setMode(attachMode)
 					setVariantId(iconVariantId)
 					setVlmBaseURL(vlmCfg.baseURL)
 					setVlmApiKey(vlmCfg.apiKey)
@@ -48,6 +50,7 @@
 					const body = {
 						iconTheme: themeId,
 						iconVariant: variantId,
+						attachMode: mode,
 						vlm: {
 							baseURL: vlmBaseURL, apiKey: vlmApiKey, model: vlmModel,
 							thinkingType: vlmThinking ? 'enabled' : 'disabled',
@@ -80,6 +83,27 @@
 			const provider = faCurrentProvider(themeId, variantId)
 			const variants = provider.variants
 			return react.createElement('div', { style: { padding: '16px', maxWidth: '760px' } },
+				// ---- 落盘方式 ----
+				react.createElement('div', { style: { marginBottom: '10px', fontSize: '13px', fontWeight: '600' } }, '落盘方式'),
+				isDesktop()
+					? react.createElement('div', null,
+						react.createElement('div', { style: { marginBottom: '8px', fontSize: '12px', lineHeight: '1.5', color: 'var(--dsw-alias-label-tertiary, rgba(128,128,128,0.9))' } },
+							'零拷贝直接引用原文件，不复制、不占空间（原文件移动或删除后引用会失效）；拷贝会把文件复制到工作区 .dsh-file-attachment/ 下，原文件变更无影响。'),
+						react.createElement('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '14px' } },
+							[{ id: 'zero-copy', label: '零拷贝（推荐）' }, { id: 'copy', label: '拷贝' }].map(o => react.createElement('button', {
+								key: o.id, type: 'button',
+								onClick: () => setMode(o.id),
+								style: {
+									padding: '7px 16px', borderRadius: '8px', fontSize: '13px', cursor: 'pointer',
+									border: '1px solid ' + (mode === o.id ? 'rgba(80,120,220,0.9)' : 'var(--dsw-alias-border-l2, rgba(128,128,128,0.3))'),
+									background: mode === o.id ? 'rgba(80,120,220,0.12)' : 'transparent',
+									color: 'inherit',
+								},
+							}, o.label)),
+						),
+					)
+					: react.createElement('div', { style: { marginBottom: '14px', fontSize: '12px', lineHeight: '1.5', color: 'var(--dsw-alias-label-tertiary, rgba(128,128,128,0.9))' } },
+						'浏览器端无法获取本地文件路径，一律复制到工作区 .dsh-file-attachment/ 下。剪切板内容（图片、长文本）同样需要复制。'),
 				// ---- 图标主题 ----
 				react.createElement('div', { style: { marginBottom: '10px', fontSize: '13px', fontWeight: '600' } }, '图标主题'),
 				react.createElement('div', { style: { marginBottom: '10px', fontSize: '12px', lineHeight: '1.5', color: 'var(--dsw-alias-label-tertiary, rgba(128,128,128,0.9))' } },

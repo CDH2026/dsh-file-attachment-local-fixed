@@ -69,21 +69,30 @@
 			)
 		}
 		// 聊天区 @文件路径 → refChip（复刻 dsh css.refChip：inline + 主题色 + 图标 + 末段名；无预览）
+		// 路径分隔符须同时认 / 与 \：插件发出的引用是 Windows 绝对路径（反斜杠），
+		// 只按 / 切分会切不开，整条长路径被当作文件名显示（即"蓝色字段变成超长字段"）。
+		function refBasename(p) {
+			const str = String(p === null || p === void 0 ? '' : p)
+			const sep = Math.max(str.lastIndexOf('/'), str.lastIndexOf('\\'))
+			return sep >= 0 && sep < str.length - 1 ? str.slice(sep + 1) : str
+		}
 		function renderRefChip(raw, path) {
-			let name = path
-			const sl = path.lastIndexOf('/')
-			if (sl >= 0 && sl < path.length - 1) name = path.slice(sl + 1)
+			const name = refBasename(path)
 			const isFolder = raw.charAt(raw.length - 1) === '/' || path.charAt(path.length - 1) === '/'
 			return react.createElement('span', {
 				title: raw,
+				// 长文件名不撑破气泡：限制最大宽度并省略中间，hover 时 title 显示完整路径。
 				style: {
-					display: 'inline', margin: '0 2px', whiteSpace: 'nowrap',
+					display: 'inline-flex', alignItems: 'center', verticalAlign: 'baseline',
+					maxWidth: '240px', margin: '0 2px',
 					color: 'var(--dsw-alias-state-business-primary)', fontWeight: 500,
 				},
 			},
-				react.createElement('span', { style: { display: 'inline-block', width: '1em', height: '1em', marginRight: '4px', verticalAlign: '-0.125em', color: 'inherit' } },
+				react.createElement('span', { style: { display: 'inline-block', width: '1em', height: '1em', marginRight: '4px', flex: 'none', verticalAlign: '-0.125em', color: 'inherit' } },
 					fileBrowseGlyph(16)),
-				name,
+				react.createElement('span', {
+					style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
+				}, name + (isFolder ? '/' : '')),
 			)
 		}
 		// 图片放大预览（Lightbox）：模块级状态，FaUserMessage 缩略图点击打开，FaLightbox 渲染
