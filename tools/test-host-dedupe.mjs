@@ -35,6 +35,7 @@ const NEEDED = [
   'const cancelledPaths',
   'function markCancelled(',
   'function isCancelled(',
+  'const reserveChains',
   'const saveIndex',
   'const refCounts',
   'function contentHash(',
@@ -232,6 +233,31 @@ await check('reserve 同名并发不抢同一路径', async () => {
   const r1 = await api.handleReserve(A, { name: 'conc.bin' })
   const r2 = await api.handleReserve(A, { name: 'conc.bin' })
   assert.notEqual(r1.path, r2.path, '同名占位必须各自独立，否则两个上传互相覆盖')
+})
+
+await check('并行 reserve 12 个同名文件：路径必须两两不同（0.17.2 数据丢失事故）', async () => {
+  // 事故现场：用户拖入 12 个文件，客户端并行发 12 个 reserve。
+  // "检查存在 → 写入"不是原子的，导致多个请求抢到同一路径，
+  // 客户端去重时把那个路径回收掉，真正在用的文件被删。
+  const jobs = []
+  for (let i = 0; i < 12; i += 1) jobs.push(api.handleReserve(A, { name: 'same.py' }))
+  const results = await Promise.all(jobs)
+  const paths = results.map((r) => r.path)
+  const uniq = new Set(paths)
+  assert.equal(uniq.size, 12, '12 个并发占位必须拿到 12 个不同路径，实际只有 ' + uniq.size + ' 个')
+})
+
+await check('并行 handleSave 同名不同内容：互不覆盖', async () => {
+  const jobs = []
+  for (let i = 0; i < 8; i += 1) jobs.push(api.handleSave(A, { name: 'race.txt', data: b64('content-' + i) }))
+  const results = await Promise.all(jobs)
+  const paths = results.map((r) => r.path)
+  assert.equal(new Set(paths).size, 8, '8 个并发保存必须各自独立')
+  // 每个文件内容都必须是自己那份，没有被覆盖
+  for (let i = 0; i < results.length; i += 1) {
+    const got = await readFile(results[i].path, 'utf8')
+    assert.ok(got.startsWith('content-'), '内容必须是写入的那份，实际：' + got)
+  }
 })
 
 for (const dir of roots) await rm(dir, { recursive: true, force: true })

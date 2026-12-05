@@ -538,9 +538,15 @@
 				if (typeof plan.savedPath !== 'string' || plan.savedPath === '') { failed += 1; continue }
 				const savedPath = plan.savedPath
 				// 占位可能撞上已有卡片（同名同内容并发）→ 放弃这条。
+				//
+				// **绝不能在重复分支里 requestRelease。**（0.17.2 修的事故）
+				// 命中 findAttachedByPath 说明这张卡片正在用这个路径；
+				// 此时回收会把它真删掉，卡片和已发出的消息里的 @路径 立刻失效
+				// （表现：聊天区显示「删除线 + 已失效」）。
+				// 重复条目本身只是个"多余的计划"，没有任何文件属于它，
+				// 直接丢弃计划即可 —— 那份占位文件归已有卡片所有。
 				if (findAttachedByPath(savedPath, bridge.sessionId) !== null) {
 					duplicate += 1
-					if (!plan.useZeroCopy) { try { requestRelease(savedPath, 'reserve-dup') } catch (err) { /* 忽略 */ } }
 					continue
 				}
 				try {
