@@ -28,10 +28,12 @@ const NEEDED = [
   'const ATTACHMENT_DIR',
   'const MAX_BYTES',
   'const BAD_CHARS',
+  'const AUDIT_PATH',
   'function stamp(',
   'async function fileExists(',
   'function decodeBase64(',
   'function cleanName(',
+  'async function auditLog(',
   'const saveIndex',
   'const refCounts',
   'function contentHash(',
@@ -68,23 +70,29 @@ function extract(startsWith) {
 }
 
 const body = NEEDED.map(extract).join('\n')
-const factory = new Function(
-  'createHash', 'access', 'mkdir', 'readFile', 'rename', 'stat', 'writeFile',
-  'join', 'resolve', 'sep',
-  body + '\nreturn { handleSave, handleRelease, ATTACHMENT_DIR, saveIndex, refCounts }',
-)
 const fsPromises = await import('node:fs/promises')
+const pathMod = await import('node:path')
+const osMod = await import('node:os')
+// 测试用临时 HOME，避免往真实 ~/.dsh 写审计日志
+const TEST_DSH_HOME = await fsPromises.mkdtemp(pathMod.join(osMod.tmpdir(), 'dfa-audit-'))
+const factory = new Function(
+  'createHash', 'access', 'appendFile', 'mkdir', 'readFile', 'stat', 'unlink', 'writeFile',
+  'join', 'resolve', 'sep', 'DSH_HOME',
+  body + '\nreturn { handleSave, handleRelease, ATTACHMENT_DIR, saveIndex, refCounts, AUDIT_PATH }',
+)
 const api = factory(
   (await import('node:crypto')).createHash,
   fsPromises.access,
+  fsPromises.appendFile,
   fsPromises.mkdir,
   fsPromises.readFile,
-  fsPromises.rename,
   fsPromises.stat,
+  fsPromises.unlink,
   fsPromises.writeFile,
-  (await import('node:path')).join,
-  (await import('node:path')).resolve,
-  (await import('node:path')).sep,
+  pathMod.join,
+  pathMod.resolve,
+  pathMod.sep,
+  TEST_DSH_HOME,
 )
 
 let failed = 0
@@ -140,37 +148,41 @@ await check('不同工作区根 → 不复用', async () => {
   assert.ok(r2.path.startsWith(B), '实际：' + r2.path)
 })
 
-await check('release 传 refs>0 → 保留原文件；refs=0 → 软删除到 .trash', async () => {
+await check('release 传 refs>0 → 保留原文件；refs=0 → 真删除', async () => {
   const r = await api.handleSave(A, { name: 'shared.txt', data: b64('shared') })
   const kept = await api.handleRelease(A, r.path, { refs: 1 })
   assert.equal(kept.removed, false)
   assert.equal(kept.retained, true)
-  assert.equal(await readFile(r.path, 'utf8'), 'shared')
+  assert.equal(await readFile(r.path, 'utf8'), 'shared', 'refs>0 时文件必须原样保留')
   const gone = await api.handleRelease(A, r.path, { refs: 0 })
   assert.equal(gone.removed, true)
-  assert.equal(gone.trashed, true, '必须是软删除')
-  // 原路径腾空
-  await assert.rejects(readFile(r.path, 'utf8'))
-  // 但文件仍在盘上，可以找回
-  assert.equal(await readFile(gone.path, 'utf8'), 'shared')
-  assert.ok(gone.path.includes('.trash'), '软删除位置应在 .trash 内：' + gone.path)
+  // 真删除：文件从盘上消失，空间被释放（回收的存在理由）
+  await assert.rejects(readFile(r.path, 'utf8'), 'refs=0 必须真删除')
 })
 
-await check('软删除永不丢内容：任何 release 后文件都还能找到', async () => {
-  const r = await api.handleSave(A, { name: 'precious.txt', data: b64('不可丢失的内容') })
-  const res = await api.handleRelease(A, r.path, { refs: 0 })
-  assert.equal(res.trashed, true)
-  assert.equal(await readFile(res.path, 'utf8'), '不可丢失的内容')
+await check('回收要释放空间：release 后目录里不再有该文件', async () => {
+  const r = await api.handleSave(A, { name: 'space.txt', data: b64('占空间的内容') })
+  const sub = join(A, api.ATTACHMENT_DIR, new Date().toISOString().slice(0, 10))
+  assert.ok((await readdir(sub)).includes('space.txt'), '保存后应当存在')
+  await api.handleRelease(A, r.path, { refs: 0 })
+  const left = await readdir(sub)
+  assert.ok(!left.includes('space.txt'), 'release 后必须真正腾出空间，实际残留：' + left.join(','))
+  // 不允许出现「软删除」的 .trash 藏匿
+  const all = await readdir(join(A, api.ATTACHMENT_DIR))
+  assert.ok(!all.includes('.trash'), '不应有 .trash 回收区（软删除已撤销）')
 })
 
-await check('同一路径软删除两次不覆盖回收区里的第一个', async () => {
-  const r1 = await api.handleSave(A, { name: 'twice.txt', data: b64('first') })
-  const t1 = await api.handleRelease(A, r1.path, { refs: 0 })
-  const r2 = await api.handleSave(A, { name: 'twice.txt', data: b64('second') })
-  const t2 = await api.handleRelease(A, r2.path, { refs: 0 })
-  assert.notEqual(t1.path, t2.path, '回收区同名必须加序号，不能覆盖')
-  assert.equal(await readFile(t1.path, 'utf8'), 'first')
-  assert.equal(await readFile(t2.path, 'utf8'), 'second')
+await check('每次 release 都写审计日志（可用于定位真凶）', async () => {
+  const r = await api.handleSave(A, { name: 'audited.txt', data: b64('audit') })
+  await api.handleRelease(A, r.path, { refs: 0, reason: 'unit-test', entryKind: 'text' })
+  const log = await readFile(api.AUDIT_PATH, 'utf8')
+  const rows = log.trim().split('\n').map((l) => JSON.parse(l))
+  const unlink = rows.find((x) => x.action === 'release.unlink' && x.target === r.path)
+  assert.ok(unlink !== undefined, '必须有 release.unlink 记录')
+  assert.equal(unlink.reason, 'unit-test', 'reason 必须落进日志')
+  assert.equal(unlink.entryKind, 'text', 'entryKind 必须落进日志')
+  const saved = rows.find((x) => x.action === 'save' && x.path === r.path)
+  assert.ok(saved !== undefined, '必须有 save 记录，才能还原完整生命周期')
 })
 
 await check('release 之后索引不再指向该路径（重新拖入会重新落盘）', async () => {

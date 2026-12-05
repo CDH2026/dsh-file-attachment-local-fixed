@@ -262,7 +262,7 @@
 					// 移除：清草稿引用 → 摘除条目 → 回收独占副本（顺序见 HANDOFF §6.2）。
 					// 文本卡片从不插 @引用，因此不需要扫草稿（sweepDraft=false）：
 					// 让它去扫只会白跑，还可能误删用户手工输入的、恰好指向同名 .txt 的引用。
-					const onRemove = () => { releaseEntry(e, e.kind !== 'text') }
+					const onRemove = () => { releaseEntry(e, e.kind !== 'text', 'card-x') }
 					if (e.isImage && e.url) {
 						// 缩略图点击放大：openLightbox 定义在后面的模块里，函数声明会提升，
 						// 调用时机（用户点击）远晚于模块求值，因此这里直接引用是安全的。
@@ -338,7 +338,7 @@
 							// （同一文件若还被别的卡片共用，requestRelease 会因计数>0 而保留）。
 							// 不弹「已填入输入框」：文字已经出现在输入框里，用户看得见，
 							// 再说一遍纯属噪音。
-							releaseEntry(e, false)
+							releaseEntry(e, false, 'text-card-inject')
 						}
 						return react.createElement('div', {
 							key: e.id,

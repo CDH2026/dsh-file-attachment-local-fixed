@@ -316,20 +316,25 @@ await check('同一段文本重复粘贴：不重复建卡', async () => {
   })
 })
 
-await check('发送后 clearAttachedFor：清卡片但绝不回收文件', async () => {
+await check('发送后：所有卡片都消失，但只删文本卡的文件', async () => {
   await withFresh(async (probe, log) => {
     probe.bridge.shell = makeShell('')
     probe.bridge.sessionId = 's1'
-    probe.attachFile({ id: 'f1', name: 'a.md', path: 'C:/ws/.dsh-file-attachment/2026-12-05/a.md', isImage: false, url: null, size: 10, sessionId: 's1' })
+    const filePath = 'C:/ws/.dsh-file-attachment/2026-12-05/a.md'
+    probe.attachFile({ id: 'f1', name: 'a.md', path: filePath, isImage: false, url: null, size: 10, sessionId: 's1' })
     await probe.attachTextCard('还没点填入的文本'.repeat(200))
     assert.equal(probe.attached.size, 2)
     probe.clearAttachedFor('s1')
-    assert.equal(probe.attached.size, 1, '文件卡随发送清空，文本卡保留')
-    assert.equal([...probe.attached.values()][0].kind, 'text')
+    // 发送意味着这一轮草稿结束：附件条不该留着上一轮的任何东西
+    assert.equal(probe.attached.size, 0, '发送后所有卡片都必须消失（含文本卡）')
     await new Promise((r) => setTimeout(r, 20))
-    // 核心断言：刚发出去的消息里还引用着这个文件，删了就是永久死链。
-    assert.equal(log.filter((c) => c.url === '/dsh-file-attachment/release').length, 0,
-      '发送后绝不能回收：已发出的消息仍指向该文件')
+    const releases = log.filter((c) => c.url === '/dsh-file-attachment/release')
+    // 文件卡的副本必须保留：已发出的消息里就是那个 @路径
+    const fileReleased = releases.some((c) => JSON.parse(c.opts.body).path === filePath)
+    assert.equal(fileReleased, false, '文件卡的副本绝不能删：已发出的消息仍引用它')
+    // 文本卡从未发送出去，副本应当回收以释放空间
+    assert.equal(releases.length, 1, '应当回收且仅回收文本卡的副本')
+    assert.equal(JSON.parse(releases[0].opts.body).entryKind, 'text', '回收的必须是文本卡')
   })
 })
 
