@@ -1,6 +1,15 @@
 // 由 tools/split-client.mjs 从单体 client.js 拆出；构建期由 tools/build-client.mjs 按序拼回。
 // 拆分只影响可维护性，运行时仍是单一模块（客户端模块系统不支持 import 同包兄弟文件）。
 
+		// Client 服务依赖：槽位 / 输入机 / 会话。
+		// 保存文件不走 remote，而是 fetch POST 宿主 webServer 路由 /dsh-file-attachment/save。
+		const inject = [
+			"slots",
+			"conversation",
+			"sessions",
+			"locale"
+		]
+
 		// ---- 模块级状态：document 监听器 / dock 槽（同步桥）/ overlay 槽（toast）共享 ----
 		let ctxRef = null // apply 时记下 ctx，供远程调用与降级判断
 		const bridge = {

@@ -1,8 +1,6 @@
-// 由 tools/split-client.mjs 从单体 client.js 拆出；构建期由 tools/build-client.mjs 按序拼回。
-// 拆分只影响可维护性，运行时仍是单一模块（客户端模块系统不支持 import 同包兄弟文件）。
+// 由 tools/build-client.mjs 从 lib/icon-adapters.js 自动生成，请勿手改。
+// 适配器层以 ES 模块形式编写（便于单独验证），组装时去掉 export 关键字内联进产物。
 
-		// ---- 图标适配器层（lib/icon-adapters.js 内联）----
-		// 渲染代码只依赖这里的接口，因此换主题是换一份数据，换图标库是换一个 provider。
 // 图标适配器层（icon adapter）。
 //
 // 设计目标：插件其余部分只依赖本文件的接口，永远不直接认识某一家图标库。
@@ -69,6 +67,28 @@ function createThemeProvider(data, meta) {
 		return iconByName(iconName)
 	}
 
+	/**
+	 * 严格解析：只在文件名/扩展名**精确命中**映射时返回图标，
+	 * 不回退到主题的兜底图标。调用方据此决定是否渲染备选徽标。
+	 * @param {string} fileName 文件名或路径
+	 * @param {string} [variantId] 变体 id
+	 * @returns {{ name: string, box: string, body: string } | null}
+	 */
+	function resolveExact(fileName, variantId) {
+		const theme = themeOf(variantId)
+		const raw = String(fileName === null || fileName === void 0 ? '' : fileName)
+		const base = raw.replace(/^.*[\\/]/u, '').toLowerCase()
+		if (base === '') return null
+		const byName = theme.fileNames[base]
+		if (byName !== void 0) return iconByName(byName)
+		const dot = base.lastIndexOf('.')
+		if (dot > 0 && dot < base.length - 1) {
+			const byExt = theme.fileExtensions[base.slice(dot + 1)]
+			if (byExt !== void 0) return iconByName(byExt)
+		}
+		return null
+	}
+
 	/** 全部已知扩展名（设置页预览与「已知类型」判断用，已排序去重）。 */
 	function knownExtensions() {
 		const set = new Set()
@@ -78,7 +98,7 @@ function createThemeProvider(data, meta) {
 		return Array.from(set).sort()
 	}
 
-	/** 全部已定义图标名（设置页绑定对话框用）。 */
+	/** 全部已定义图标名。 */
 	function iconNames() {
 		return Object.keys(icons).sort()
 	}
@@ -107,6 +127,7 @@ function createThemeProvider(data, meta) {
 		version: data.version || '',
 		source: data.source || '',
 		resolve,
+		resolveExact,
 		iconByName,
 		buildIndex,
 		knownExtensions,
@@ -181,20 +202,3 @@ function resolveWithBindings(provider, bindings, fileName, variantId) {
 	// 3) 回退到主题自身的解析
 	return provider.resolve(fileName, variantId)
 }
-
-		// <<< END inlined icon themes
-
-
-
-
-
-
-
-		// Client 服务依赖：槽位 / 输入机 / 会话。
-		// 保存文件不走 remote，而是 fetch POST 宿主 webServer 路由 /dsh-file-attachment/save。
-		const inject = [
-			"slots",
-			"conversation",
-			"sessions",
-			"locale"
-		]

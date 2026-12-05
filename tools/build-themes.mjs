@@ -10,6 +10,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { buildMaterial, buildIconify, buildSeti, attachAssociations, finalize } from './theme-converters.mjs'
+import { buildVscodeAssociations } from './vscode-assoc.mjs'
 
 const SRC = process.argv[2] || 'build/vendor'
 const OUT = process.argv[3] || 'build/themes'
@@ -56,20 +57,11 @@ for (const entry of CATALOG) {
     const one = readCjsTable(path.join(assocDir, 'dist/generated/FileExtensions1ToIcon.js'))
     const two = readCjsTable(path.join(assocDir, 'dist/generated/FileExtensions2ToIcon.js'))
     const names = readCjsTable(path.join(assocDir, 'dist/generated/FileNamesToIcon.js'))
-    const ext = { ...one, ...two }
-    // Upstream icon names use `file_type_<name>.svg`; the collection prefixes them.
-    const prefix = 'file-type-'
-    const remap = (table) => {
-      const out = {}
-      for (const [k, v] of Object.entries(table)) {
-        const stem = v.replace(/^file_type_/u, '').replace(/_/gu, '-')
-        const candidates = [prefix + stem, stem, v]
-        const hit = candidates.find(c => payload.icons[c] !== void 0)
-        if (hit !== void 0) out[k.toLowerCase()] = hit
-      }
-      return out
-    }
-    payload = attachAssociations(payload, remap(ext), remap(names))
+    void one; void two; void names
+    // 上游 npm 包只有 ~420 条扩展名映射（md/py/js/ts 等热门项都缺失）；
+    // 用 buildVscodeAssociations 先吃上游表，再用语言图标名反推补全。
+    const assoc = buildVscodeAssociations(new Set(Object.keys(payload.icons)))
+    payload = attachAssociations(payload, assoc.ext, assoc.name)
   }
 
   const file = path.join(OUT, entry.id + '.json')

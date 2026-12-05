@@ -31,6 +31,10 @@
 			+ '@media (pointer:coarse){.dfa-remove{opacity:1}}'
 			+ '@media (prefers-reduced-motion:reduce){.dfa-remove{transition:none}}'
 			+ '.dfa-card:hover .dfa-name,.dfa-card:focus-within .dfa-name{padding-right:18px}'
+			// 图标缺失时的备选徽标：透明背景 + 淡蓝色扩展名文字；
+			// 系统深色模式下换成另一种蓝，保证深底上仍有对比度。
+			+ '.dfa-fallback{color:var(--dfa-fallback-fg,#4a86e8)}'
+			+ '@media (prefers-color-scheme:dark){.dfa-fallback{color:var(--dfa-fallback-fg-dark,#5b9bf8)}}'
 		// 幂等注入：同一 profile 内多次加载只留一个 style 节点（官方同款 data-plugin-css 去重）。
 		function ensureFaCss() {
 			if (typeof document === 'undefined' || document.head === null) return

@@ -7,7 +7,6 @@
 		function FaSettingsPage() {
 			const [themeId, setThemeId] = react.useState(iconThemeId)
 			const [variantId, setVariantId] = react.useState(iconVariantId)
-			const [bindings, setBindings] = react.useState({ ext: {}, name: {} })
 			const [vlmBaseURL, setVlmBaseURL] = react.useState('')
 			const [vlmApiKey, setVlmApiKey] = react.useState('')
 			const [vlmModel, setVlmModel] = react.useState('')
@@ -16,14 +15,19 @@
 			const [filter, setFilter] = react.useState('')
 			const [saved, setSaved] = react.useState(false)
 			const [saving, setSaving] = react.useState(false)
-			const [bindOpen, setBindOpen] = react.useState(null) // 正在绑定的图标名
+			const [themeTick, setThemeTick] = react.useState(0) // 主题体到达后强制刷新
+			// 订阅主题到达：切换到尚未加载的主题时，数据回来后重渲染预览。
+			react.useEffect(() => {
+				const fn = () => setThemeTick(n => n + 1)
+				faThemeSubs.add(fn)
+				return () => { faThemeSubs.delete(fn) }
+			}, [])
 			react.useEffect(() => {
 				let live = true
 				loadConfig().then(() => {
 					if (!live) return
 					setThemeId(iconThemeId)
 					setVariantId(iconVariantId)
-					setBindings({ ext: { ...iconBindings.ext }, name: { ...iconBindings.name } })
 					setVlmBaseURL(vlmCfg.baseURL)
 					setVlmApiKey(vlmCfg.apiKey)
 					setVlmModel(vlmCfg.model)
@@ -44,7 +48,6 @@
 					const body = {
 						iconTheme: themeId,
 						iconVariant: variantId,
-						bindings: bindings,
 						vlm: {
 							baseURL: vlmBaseURL, apiKey: vlmApiKey, model: vlmModel,
 							thinkingType: vlmThinking ? 'enabled' : 'disabled',
@@ -64,26 +67,18 @@
 					} else announce('保存失败')
 				} catch (err) { announce('保存失败') } finally { setSaving(false) }
 			}
-			// 预览索引：随变体变化重建（主题只有一个时额外开销可忽略）
+			// 预览索引：随「选中的主题」「选中的变体」「过滤词」重建。
+			// 关键：这里必须用 themeId / variantId（组件本地状态），不能用已保存的
+			// iconThemeId，否则点击更换图标库后预览不会立即刷新。
 			const index = react.useMemo(() => {
-				const provider = faCurrentProvider()
+				const provider = faCurrentProvider(themeId, variantId)
 				const rows = provider.buildIndex(variantId)
 				const q = filter.trim().toLowerCase()
 				const filtered = q === '' ? rows : rows.filter(r => r.ext.includes(q) || r.icon.includes(q))
 				return filtered.slice(0, 600)
-			}, [variantId, filter])
-			// 绑定：把某个扩展名固定到指定图标名
-			function setBinding(ext, iconName) {
-				setBindings(prev => {
-					const next = { ext: { ...prev.ext }, name: { ...prev.name } }
-					if (iconName === '') delete next.ext[ext]
-					else next.ext[ext] = iconName
-					return next
-				})
-			}
-			const provider = faCurrentProvider()
+			}, [themeId, variantId, filter, themeTick])
+			const provider = faCurrentProvider(themeId, variantId)
 			const variants = provider.variants
-			const iconNames = provider.iconNames()
 			return react.createElement('div', { style: { padding: '16px', maxWidth: '760px' } },
 				// ---- 图标主题 ----
 				react.createElement('div', { style: { marginBottom: '10px', fontSize: '13px', fontWeight: '600' } }, '图标主题'),
@@ -97,8 +92,7 @@
 						title: c.note || '',
 						onClick: () => { setThemeId(c.id); void faThemeLoad(c.id).then(() => faThemeNotify()) },
 						style: {
-							padding: '7px 16px', borderRadius: '8px', fontSize: '13px', cursor: 'pointer',
-							border: '1px solid ' + (themeId === c.id ? 'rgba(80,120,220,0.9)' : 'var(--dsw-alias-border-l2, rgba(128,128,128,0.3))'),
+							padding: '7px 16px', borderRadius: '8px', fontSize: '13px', border: '1px solid ' + (themeId === c.id ? 'rgba(80,120,220,0.9)' : 'var(--dsw-alias-border-l2, rgba(128,128,128,0.3))'),
 							background: themeId === c.id ? 'rgba(80,120,220,0.12)' : 'transparent',
 							color: 'inherit',
 						},
@@ -127,38 +121,21 @@
 				// 图标网格
 				react.createElement('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(104px, 1fr))', gap: '6px', maxHeight: '340px', overflowY: 'auto', padding: '8px', borderRadius: '10px', background: 'var(--dsw-alias-bg-layer-1, rgba(128,128,128,0.04))', border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.14))' } },
 					index.map(row => {
-						const bound = bindings.ext[row.ext]
-						const shown = bound !== void 0
-							? resolveWithBindings(provider, bindings, 'x.' + row.ext, variantId)
-							: { box: row.box, body: row.body }
+						const shown = { box: row.box, body: row.body }
 						return react.createElement('div', {
 							key: row.ext,
-							title: '.' + row.ext + ' → ' + (bound !== void 0 ? bound : row.icon),
-							onClick: () => setBindOpen(row.ext),
-							style: { display: 'flex', alignItems: 'center', gap: '6px', padding: '4px 6px', borderRadius: '8px', cursor: 'pointer', background: bindOpen === row.ext ? 'rgba(80,120,220,0.14)' : 'transparent', minWidth: 0 },
+							title: '.' + row.ext + ' → ' + row.icon,
+							style: { display: 'flex', alignItems: 'center', gap: '6px', padding: '4px 6px', borderRadius: '8px', cursor: 'pointer', background: 'transparent', minWidth: 0 },
 						},
 							shown === null ? null : react.createElement('span', {
 								style: { width: '20px', height: '20px', flex: 'none', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' },
 								dangerouslySetInnerHTML: { __html: '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="' + shown.box + '" aria-hidden="true">' + shown.body + '</svg>' },
 							}),
-							react.createElement('span', { style: { fontSize: '11px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: bound !== void 0 ? 'rgba(80,140,220,0.95)' : 'inherit' } }, '.' + row.ext),
+							react.createElement('span', { style: { fontSize: '11px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'inherit' } }, '.' + row.ext),
 						)
 					}),
 				),
-				// 绑定对话框
-				bindOpen === null ? null : react.createElement('div', { style: { marginTop: '10px', padding: '12px 14px', borderRadius: '10px', border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.3))', display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
-					react.createElement('span', { style: { fontSize: '12px' } }, '为 .' + bindOpen + ' 指定图标：'),
-					react.createElement('select', {
-						value: bindings.ext[bindOpen] || '',
-						onChange: (e) => setBinding(bindOpen, e.target.value),
-						style: { padding: '6px 8px', borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.3))', background: 'transparent', color: 'inherit', fontSize: '12px', maxWidth: '260px' },
-					},
-						react.createElement('option', { value: '' }, '跟随主题'),
-						iconNames.map(n => react.createElement('option', { key: n, value: n }, n)),
-					),
-					react.createElement('button', { type: 'button', onClick: () => setBindOpen(null), style: { padding: '5px 12px', borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.3))', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: '12px' } }, '完成'),
-				),
-				// ---- VLM ----
+// ---- VLM ----
 				react.createElement('div', { style: { margin: '18px 0', padding: '14px 16px', borderRadius: '12px', background: 'var(--dsw-alias-bg-layer-1, rgba(128,128,128,0.04))', border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.14))' } },
 					react.createElement('div', { style: { marginBottom: '8px', fontSize: '13px', fontWeight: '600' } }, t('vlm.title')),
 					react.createElement('div', { style: { marginBottom: '10px', fontSize: '12px', color: 'var(--dsw-alias-label-tertiary, rgba(128,128,128,0.9))' } }, t('vlm.hint')),

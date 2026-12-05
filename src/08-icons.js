@@ -6,13 +6,22 @@
 		// 用户绑定 → 主题文件名映射 → 主题扩展名映射 → 兜底图标。
 		let faProviderCache = null
 		let faProviderKey = ''
-		function faCurrentProvider() {
-			const key = iconThemeId + '\u0000' + iconVariantId
+		/**
+		 * 取当前主题的 provider。
+		 * @param {string} [themeOverride] 显式指定主题 id（设置页预览用：它要在保存前
+		 *        就按"选中的主题"渲染，而不能读已保存的 iconThemeId）。
+		 * @param {string} [variantOverride] 显式指定变体 id，同上。
+		 * @returns {object} IconProvider
+		 */
+		function faCurrentProvider(themeOverride, variantOverride) {
+			const wantTheme = typeof themeOverride === 'string' && themeOverride !== '' ? themeOverride : iconThemeId
+			const wantVariant = typeof variantOverride === 'string' && variantOverride !== '' ? variantOverride : iconVariantId
+			const key = wantTheme + '\u0000' + wantVariant
 			if (faProviderCache !== null && faProviderKey === key) return faProviderCache
 			const bundle = faThemeData()
 			const themes = bundle.themes || {}
 			// 主题缺失（配置指向已移除的主题）时回退到目录里第一个可用主题，绝不白屏。
-			let id = iconThemeId
+			let id = wantTheme
 			if (themes[id] === void 0) {
 				const first = (bundle.catalog || []).find(c => themes[c.id] !== void 0)
 				id = first !== void 0 ? first.id : Object.keys(themes)[0]
@@ -21,7 +30,7 @@
 				? { icons: {}, variants: {}, defaultIcon: 'file' }
 				: themes[id]
 			const entry = (bundle.catalog || []).find(c => c.id === id) || { id, name: id, variants: ['default'] }
-			faProviderCache = createThemeProvider(
+			const provider = createThemeProvider(
 				// 适配器契约里变体映射叫 themes，主题数据里叫 variants；在此对齐，运行时只认一种。
 				{ icons: data.icons, themes: data.variants, defaultIcon: data.defaultIcon, version: entry.version, source: entry.source },
 				{
@@ -30,8 +39,12 @@
 					variants: (entry.variants || ['default']).map(v => ({ id: v, name: VARIANT_LABELS[v] || v })),
 				},
 			)
-			faProviderKey = key
-			return faProviderCache
+			// 只有"当前生效"的组合才进缓存；预览用的临时 provider 不污染缓存。
+			if (key === iconThemeId + '\u0000' + iconVariantId) {
+				faProviderCache = provider
+				faProviderKey = key
+			}
+			return provider
 		}
 		// 官方 fileSizeText：B / KB / MB / GB，单位不带空格，10 以下保留 1 位小数
 		function faSizeText(bytes) {
@@ -44,6 +57,58 @@
 			const gb = mb / 1024
 			return (gb < 10 ? gb.toFixed(1) : String(Math.round(gb))) + 'GB'
 		}
+		// ---- 图标缺失时的备选徽标 ----
+		// 主题里没有对应图标（未知扩展名、或该库未收录）时不渲染空白方块，
+		// 改为透明背景 + 淡蓝色扩展名文字；系统深色模式下自动转为深蓝色。
+		// 配色用 CSS 变量定义在 FA_CSS 里，跟随 prefers-color-scheme 切换。
+		function faExtLabel(name) {
+			const raw = String(name === null || name === void 0 ? '' : name)
+				// 只取文件名部分（兼容 Windows 反斜杠路径）
+				.replace(/^.*[\\/]/u, '')
+			const dot = raw.lastIndexOf('.')
+			const ext = dot > 0 && dot < raw.length - 1 ? raw.slice(dot + 1) : ''
+			const label = ext === '' ? (raw === '' ? 'FILE' : raw) : ext
+			return label.toUpperCase().slice(0, 4)
+		}
+		/**
+		 * 判断某文件是否被用户显式绑定过图标（文件名绑定或扩展名绑定）。
+		 * 绑定是显式配置，即使主题没有该类型也应生效。
+		 * @param {{ ext: object, name: object }} bindings
+		 * @param {string} name 文件名
+		 * @returns {boolean}
+		 */
+		function iconHasBinding(bindings, name) {
+			if (bindings === null || typeof bindings !== 'object') return false
+			const base = String(name === null || name === void 0 ? '' : name).replace(/^.*[\\/]/u, '').toLowerCase()
+			if (base === '') return false
+			if (bindings.name && typeof bindings.name[base] === 'string' && bindings.name[base] !== '') return true
+			const dot = base.lastIndexOf('.')
+			if (dot <= 0 || dot >= base.length - 1) return false
+			const ext = base.slice(dot + 1)
+			return !!(bindings.ext && typeof bindings.ext[ext] === 'string' && bindings.ext[ext] !== '')
+		}
+		/**
+		 * 渲染扩展名文字徽标（无图标时的备选）。
+		 * @param {string} name 文件名
+		 * @param {number} s 边长（px）
+		 * @returns {object} React 元素
+		 */
+		function FaExtBadge(name, s) {
+			const label = faExtLabel(name)
+			// 字号随字符数与边长收敛，保证短边不溢出
+			const base = label.length >= 4 ? 0.27 : label.length === 3 ? 0.3 : 0.34
+			return react.createElement('span', {
+				'aria-hidden': true,
+				className: 'dfa-fallback',
+				style: {
+					width: s + 'px', height: s + 'px', flex: 'none',
+					display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+					fontSize: Math.max(8, Math.round(s * base)) + 'px',
+					fontWeight: 600, lineHeight: 1, letterSpacing: '0.02em',
+					background: 'transparent',
+				},
+			}, label)
+		}
 		// 图标渲染：几何（viewBox + 图形体）来自适配器，渲染细节与具体库无关。
 		function FaFileIcon(name, size) {
 			const s = typeof size === 'number' && size > 0 ? size : 28
@@ -51,14 +116,19 @@
 			if (faThemeCache === null) void faThemeWarmup()
 			let icon = null
 			try {
-				icon = resolveWithBindings(faCurrentProvider(), iconBindings, name, iconVariantId)
+				const provider = faCurrentProvider()
+				const bindings = iconBindings
+				// 用户绑定优先：绑定是显式指定，命中即用。
+				const bound = resolveWithBindings(provider, bindings, name, iconVariantId)
+				// 但只有"精确命中"才算该库认识这个文件；仅靠主题兜底图标说明它没有对应图标，
+				// 此时改渲染备选徽标（透明背景 + 扩展名文字），与用户要求一致。
+				const exact = typeof provider.resolveExact === 'function'
+					? provider.resolveExact(name, iconVariantId)
+					: null
+				const hasBinding = iconHasBinding(bindings, name)
+				icon = (exact !== null || hasBinding) ? bound : null
 			} catch (err) { icon = null }
-			if (icon === null) {
-				return react.createElement('span', {
-					'aria-hidden': true,
-					style: { width: s + 'px', height: s + 'px', flex: 'none', display: 'inline-block' },
-				})
-			}
+			if (icon === null) return FaExtBadge(name, s)
 			return react.createElement('span', {
 				'aria-hidden': true,
 				style: {

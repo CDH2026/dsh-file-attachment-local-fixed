@@ -73,6 +73,56 @@ safeCall('registerRoutes', () => registerRoutes(ctx))
 另外 `registerRoutes` 的守卫由「仅测 `undefined`」加强为同时拦截
 `null` 与缺少 `register` 方法的情况。
 
+## 0.10.2：补全图标覆盖 + 移除自定义绑定 + 预览只读
+
+### 15. 补全两套图标库的常用类型
+
+审计发现上游的关联表严重不全，不是我们的转换出错：
+
+| 主题 | 修复前 | 修复后 | 说明 |
+| --- | --- | --- | --- |
+| material | 1393 | 1393 | 本来就完整 |
+| vscode | 420 | **573** | npm 版 vscode-icons-js 只有 420 条，`md`/`py`/`js`/`ts`/`jsx` 全缺 |
+| seti | 97 | **197** | 靠文件名推导，而占位名是 `Excell.xlsx` 这类人类标签 |
+
+**vscode 的根因**：npm 上 `vscode-icons-js` 的 `FileExtensions1ToIcon` 只覆盖 420 个扩展名，
+热门项恰好不在其中。而 iconify 集合有 1775 个图标。解法是
+[`tools/vscode-ext-map.mjs`](tools/vscode-ext-map.mjs)：按**真实图标 stem** 反推扩展名
+（`typescript`→`ts`、`reactts`→`tsx`、`reactjs`→`jsx`、`dartlang`→`dart`、`debian`→`deb`），
+每条都在构建时校验图标存在，不存在就跳过。
+
+**seti 的根因**：`file-types/` 里的占位文件名是人类标签而非图标名，slug 匹配命中率极低。
+解法是 [`tools/seti-ext-map.mjs`](tools/seti-ext-map.mjs)：显式扩展名 → seti 图标 stem 表。
+
+实测 50 个高频扩展名：**material 50/50、vscode 49/50（仅缺 `lock`）、seti 41/50**。
+seti 缺口多是因为该库本身就是 169 个图标的精简集合，它按族归类（config/audio/video/zip），
+没有的类型走备选徽标——这是它的设计风格，不是缺陷。
+
+### 16. 移除「自定义图标绑定」功能
+
+之前设置页允许点预览格给扩展名指定任意图标。这打开了需求蔓延的口子：
+换库、导入 SVG、清理孤儿绑定……用户要的其实是**三套足够完善的库**，不是一套图标编辑器。
+
+本版移除：
+
+- 预览格的 `onClick` 与 `cursor:pointer` → **点击无反应，纯展示**
+- 绑定对话框、`setBinding`、`bindings` 状态、保存时的 `bindings` 字段
+
+配置里残留的 `bindings` 会被宿主规范化函数丢弃，不影响已有配置文件。
+
+### 17. 图标缺失时的备选徽标
+
+主题未收录某扩展名时不再渲染空白方块，改为**透明背景 + 淡蓝色扩展名文字**，
+系统深色模式自动换色：
+
+```css
+.dfa-fallback{color:var(--dfa-fallback-fg,#4a86e8)}
+@media (prefers-color-scheme:dark){.dfa-fallback{color:var(--dfa-fallback-fg-dark,#5b9bf8)}}
+```
+
+判定规则是**精确命中**：适配器新增 `resolveExact()`，只有文件名或扩展名真正出现在主题映射里
+才算「有图标」。仅靠主题兜底图标（`default`）返回的，视为该库没有此类型，渲染徽标。
+
 ## 0.10.0：主题数据移出文件 + 客户端源码拆分
 
 0.9.0 把三套主题内联进 `lib/client.js`，文件涨到 **4.21 MB**。这是把「自包含」理解错了：

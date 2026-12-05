@@ -8,6 +8,7 @@
 //
 // Each builder only needs to understand one upstream layout.
 import fs from 'node:fs'
+import { SETI_EXT_ICONS } from './seti-ext-map.mjs'
 import path from 'node:path'
 
 const SVG_BOX = /viewBox=["']([^"']+)["']/
@@ -129,9 +130,11 @@ export function buildIconify(pkgDir, meta) {
 
 /**
  * seti-ui → payload.
- * seti ships `icons/*.svg` plus `file-types/<Human Name>.<ext>` placeholders;
- * the association table lives in the compiled Less/Coffee sources, so this builder
- * derives extension mappings from the placeholder file names.
+ *
+ * seti ships `icons/*.svg` plus `file-types/<Human Name>.<ext>` placeholders whose
+ * name is a human label ("Excell.xlsx"), not an icon stem. Slugging that label
+ * misses most types, so mappings come from an explicit extension -> stem table
+ * (tools/seti-ext-map.mjs) validated against the icons actually present.
  */
 export function buildSeti(pkgDir, meta) {
   const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'))
@@ -147,40 +150,15 @@ export function buildSeti(pkgDir, meta) {
   }
 
   const ext = {}
-  const names = {}
-  const typesDir = path.join(pkgDir, 'file-types')
-  if (fs.existsSync(typesDir)) {
-    const stems = Object.keys(icons)
-    for (const entry of fs.readdirSync(typesDir)) {
-      const dot = entry.lastIndexOf('.')
-      if (dot <= 0) continue
-      const e = entry.slice(dot + 1).toLowerCase()
-      if (e === '' || ext[e] !== void 0) continue
-      // "Adobe Photoshop.psd" -> "adobe-photoshop"; seti names icons by a short stem,
-      // so try the full slug, then its words, then a loose normalised match.
-      const human = entry.slice(0, dot).replace(/\s*\(.*\)$/u, '').trim().toLowerCase()
-      const slug = human.replace(/[^a-z0-9]+/gu, '-').replace(/^-|-$/gu, '')
-      const compact = slug.replace(/-/gu, '')
-      const words = slug.split('-')
-      const candidates = [
-        slug, compact,
-        words[words.length - 1],
-        words[0],
-        slug.replace(/-(file|icon)$/u, ''),
-      ]
-      let pick = candidates.find(c => c !== '' && icons[c] !== void 0)
-      if (pick === void 0) {
-        // Last resort: an icon stem that starts with the same word.
-        pick = stems.find(s => s !== '' && (s === compact || slug.startsWith(s + '-') || s.startsWith(words[0] + '-')))
-      }
-      if (pick !== void 0) ext[e] = pick
-    }
+  for (const [extension, stem] of Object.entries(SETI_EXT_ICONS)) {
+    if (icons[stem] === void 0) continue
+    ext[extension.toLowerCase()] = stem
   }
 
   return finalize({
     id: meta.id, name: meta.name, version: pkg.version, license: 'MIT',
     source: 'jesseweed/seti-ui',
-    variants: { default: { fileExtensions: ext, fileNames: names } },
+    variants: { default: { fileExtensions: ext, fileNames: {} } },
     icons, defaultIcon: 'default',
   })
 }
