@@ -69,18 +69,19 @@ function extract(startsWith) {
 
 const body = NEEDED.map(extract).join('\n')
 const factory = new Function(
-  'createHash', 'access', 'mkdir', 'readFile', 'stat', 'unlink', 'writeFile',
+  'createHash', 'access', 'mkdir', 'readFile', 'rename', 'stat', 'writeFile',
   'join', 'resolve', 'sep',
   body + '\nreturn { handleSave, handleRelease, ATTACHMENT_DIR, saveIndex, refCounts }',
 )
+const fsPromises = await import('node:fs/promises')
 const api = factory(
   (await import('node:crypto')).createHash,
-  (await import('node:fs/promises')).access,
-  (await import('node:fs/promises')).mkdir,
-  (await import('node:fs/promises')).readFile,
-  (await import('node:fs/promises')).stat,
-  (await import('node:fs/promises')).unlink,
-  (await import('node:fs/promises')).writeFile,
+  fsPromises.access,
+  fsPromises.mkdir,
+  fsPromises.readFile,
+  fsPromises.rename,
+  fsPromises.stat,
+  fsPromises.writeFile,
   (await import('node:path')).join,
   (await import('node:path')).resolve,
   (await import('node:path')).sep,
@@ -139,7 +140,7 @@ await check('不同工作区根 → 不复用', async () => {
   assert.ok(r2.path.startsWith(B), '实际：' + r2.path)
 })
 
-await check('release 传 refs>0 → 保留文件，refs=0 → 删除', async () => {
+await check('release 传 refs>0 → 保留原文件；refs=0 → 软删除到 .trash', async () => {
   const r = await api.handleSave(A, { name: 'shared.txt', data: b64('shared') })
   const kept = await api.handleRelease(A, r.path, { refs: 1 })
   assert.equal(kept.removed, false)
@@ -147,15 +148,40 @@ await check('release 传 refs>0 → 保留文件，refs=0 → 删除', async () 
   assert.equal(await readFile(r.path, 'utf8'), 'shared')
   const gone = await api.handleRelease(A, r.path, { refs: 0 })
   assert.equal(gone.removed, true)
+  assert.equal(gone.trashed, true, '必须是软删除')
+  // 原路径腾空
   await assert.rejects(readFile(r.path, 'utf8'))
+  // 但文件仍在盘上，可以找回
+  assert.equal(await readFile(gone.path, 'utf8'), 'shared')
+  assert.ok(gone.path.includes('.trash'), '软删除位置应在 .trash 内：' + gone.path)
 })
 
-await check('release 之后索引不再指向已删路径', async () => {
+await check('软删除永不丢内容：任何 release 后文件都还能找到', async () => {
+  const r = await api.handleSave(A, { name: 'precious.txt', data: b64('不可丢失的内容') })
+  const res = await api.handleRelease(A, r.path, { refs: 0 })
+  assert.equal(res.trashed, true)
+  assert.equal(await readFile(res.path, 'utf8'), '不可丢失的内容')
+})
+
+await check('同一路径软删除两次不覆盖回收区里的第一个', async () => {
+  const r1 = await api.handleSave(A, { name: 'twice.txt', data: b64('first') })
+  const t1 = await api.handleRelease(A, r1.path, { refs: 0 })
+  const r2 = await api.handleSave(A, { name: 'twice.txt', data: b64('second') })
+  const t2 = await api.handleRelease(A, r2.path, { refs: 0 })
+  assert.notEqual(t1.path, t2.path, '回收区同名必须加序号，不能覆盖')
+  assert.equal(await readFile(t1.path, 'utf8'), 'first')
+  assert.equal(await readFile(t2.path, 'utf8'), 'second')
+})
+
+await check('release 之后索引不再指向该路径（重新拖入会重新落盘）', async () => {
   const r = await api.handleSave(A, { name: 'reuse.txt', data: b64('reuse') })
   await api.handleRelease(A, r.path, { refs: 0 })
   const again = await api.handleSave(A, { name: 'reuse.txt', data: b64('reuse') })
-  assert.equal(again.deduped, false, '旧索引必须被清掉，否则会复用死路径')
-  assert.equal(await readFile(again.path, 'utf8'), 'reuse')
+  assert.equal(again.deduped, false, '旧索引必须被清掉，不能声称"已存在"')
+  assert.equal(await readFile(again.path, 'utf8'), 'reuse', '内容必须重新写回')
+  // 软删除腾空了原路径，重新落盘回到同一路径是期望行为（路径稳定、chip 不会跳）。
+  // 旧副本仍在 .trash 里，两份内容都在。
+  assert.equal(again.path, r.path, '原路径已腾空，应复用同一路径')
 })
 
 await check('索引文件被手工删除后再次保存能自愈', async () => {
