@@ -7,7 +7,10 @@
 			"slots",
 			"conversation",
 			"sessions",
-			"locale"
+			"locale",
+			// 用于聊天区 chip 的「用系统程序打开文件」：ctx.remote 的 path.open / path.reveal，
+			// 与官方 @deepseek-ai/dsh-client-ui-open-in-app 同一套远程能力。
+			"remote"
 		]
 
 		// ---- 模块级状态：document 监听器 / dock 槽（同步桥）/ overlay 槽（toast）共享 ----

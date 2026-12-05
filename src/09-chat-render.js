@@ -161,12 +161,46 @@
 				.finally(() => { statInFlight = false })
 		}
 
+		/**
+		 * 渲染一个文件的 @引用 chip（聊天区已发出的消息里）。
+		 *
+		 * 交互：
+		 *   - 单击 → 用系统默认程序打开该文件
+		 *   - Ctrl/⌘ + 单击 → 在文件管理器中显示（定位到该文件）
+		 *   - 文件夹 → 单击直接在文件管理器打开
+		 *   - 已失效 → 点击无害提示，不尝试打开
+		 *
+		 * 之前 chip 是纯展示（不可点），用户只能复制路径自己去打开，
+		 * 这对"发完之后想再看一眼"的场景很不友好。
+		 *
+		 * @param {string} raw 原始 token（含 @）
+		 * @param {string} path 绝对路径
+		 */
 		function renderRefChip(raw, path) {
 			const name = refBasename(path)
 			const isFolder = raw.charAt(raw.length - 1) === '/' || path.charAt(path.length - 1) === '/'
 			const missing = !isFolder && missingRefs.has(path)
+			const onClick = (ev) => {
+				if (ev !== null && ev !== void 0 && typeof ev.stopPropagation === 'function') ev.stopPropagation()
+				if (missing) {
+					announce('这个文件已不存在：' + path)
+					return
+				}
+				const reveal = ev !== null && ev !== void 0 && (ev.ctrlKey === true || ev.metaKey === true)
+				void openPathInSystem(path, isFolder || reveal ? 'reveal' : 'open')
+			}
+			const tip = missing
+				? raw + '\n（文件已不存在）'
+				: raw + (isFolder ? '\n点击在文件管理器中打开' : '\n点击用默认程序打开 · Ctrl+点击在文件夹中显示')
 			return react.createElement('span', {
-				title: missing ? raw + '\n（文件已不存在）' : raw,
+				title: tip,
+				onClick,
+				// 让 chip 出现在 Tab 焦点序列里，键盘也能触发
+				role: 'button',
+				tabIndex: 0,
+				onKeyDown: (ev) => {
+					if (ev && (ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); onClick(ev) }
+				},
 				// 长文件名不撑破气泡：限制最大宽度并省略中间，hover 时 title 显示完整路径。
 				style: {
 					display: 'inline-flex', alignItems: 'center', verticalAlign: 'baseline',
@@ -177,6 +211,7 @@
 					textDecoration: missing ? 'line-through' : 'none',
 					fontWeight: missing ? 400 : 500,
 					opacity: missing ? 0.75 : 1,
+					cursor: missing ? 'not-allowed' : 'pointer',
 				},
 			},
 				react.createElement('span', { style: { display: 'inline-block', width: '1em', height: '1em', marginRight: '4px', flex: 'none', verticalAlign: '-0.125em', color: 'inherit' } },
@@ -189,6 +224,7 @@
 				}, '已失效') : null,
 			)
 		}
+
 		// 图片放大预览（Lightbox）：模块级状态，FaUserMessage 缩略图点击打开，FaLightbox 渲染
 		let lightboxSrc = null
 		let lightboxName = ''
@@ -223,6 +259,67 @@
 				}, '×'),
 			)
 		}
+		// ---- 在系统中打开文件（已发出的 chip 可点击）----
+		//
+		// dsh 的官方做法是走 `ctx.remote` 的 path.open / path.reveal
+		// （见 @deepseek-ai/dsh-client-ui-open-in-app 的 OpenInAppPathController）。
+		// 插件注入了 `remote` 服务，可以直接用。
+		//
+		// 为什么不用 /api/file：那条路由是给 <img> 预览用的，
+		// 直接把路径塞进 window.open 只会让浏览器下载或显示乱码，
+		// 起不到"用系统默认程序打开"的效果。
+		//
+		// 三层降级：
+		//   1. ctx.remote 的 path.open（桌面端最佳，能调起系统关联程序）
+		//   2. 退化为 path.reveal（在资源管理器里选中该文件）
+		//   3. 都没有 → 提示用户（不静默失败）
+
+		/** 保存 apply 时拿到的 ctx，供打开文件用。 */
+		let chatCtxRef = null
+
+		/**
+		 * 用系统默认程序打开一个绝对路径。
+		 * @param {string} p 绝对路径
+		 * @param {'open'|'reveal'} action 打开 / 在文件管理器中显示
+		 * @returns {Promise<boolean>} 是否成功发起
+		 */
+		async function openPathInSystem(p, action) {
+			if (typeof p !== 'string' || p === '') return false
+			const ctx = chatCtxRef
+			const remote = ctx !== null && ctx !== void 0 && typeof ctx.get === 'function' ? ctx.get('remote') : null
+			if (remote === null || remote === void 0) {
+				announce('无法打开：当前环境不支持（需要桌面端）')
+				return false
+			}
+			const act = action === 'reveal' ? 'reveal' : 'open'
+			try {
+				// remote 命名空间的方法形如 path.open({ path, action })
+				const pathNs = remote.path
+				if (pathNs === null || pathNs === void 0) {
+					announce('无法打开：remote.path 不可用')
+					return false
+				}
+				const fn = act === 'reveal' ? pathNs.reveal : pathNs.open
+				if (typeof fn !== 'function') {
+					announce('无法打开：remote.path.' + act + ' 不可用')
+					return false
+				}
+				await fn.call(pathNs, { path: p, action: act })
+				return true
+			} catch (err) {
+				// 打开失败时退回"在文件管理器中显示"，多数情况下仍能满足用户。
+				try {
+					const pathNs = remote.path
+					if (pathNs !== null && pathNs !== void 0 && typeof pathNs.reveal === 'function') {
+						await pathNs.reveal.call(pathNs, { path: p, action: 'reveal' })
+						return true
+					}
+				} catch (err2) { /* 落到下面的提示 */ }
+				announce('打开失败：' + (err && err.message ? err.message : String(err)))
+				return false
+			}
+		}
+
 		// 宿主文件服务 URL：与 dsh AssistantMarkdown.localPathMediaUrl 同机制
 		function imageUrlFor(path) {
 			return '/api/file?path=' + encodeURIComponent(path)

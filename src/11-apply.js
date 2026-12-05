@@ -3,6 +3,8 @@
 
 		function apply(ctx) {
 			ctxRef = ctx
+			// 聊天区 chip 的打开文件功能需要 ctx（取 remote 服务）
+			chatCtxRef = ctx
 			// 注入官方附件卡片样式（幂等，一个 profile 只留一个 style 节点）
 			try { ensureFaCss() } catch (err) { /* 忽略：样式注入失败不影响功能 */ }
 			if (typeof console !== 'undefined' && console.log) console.log('[dsh-file-attachment] apply', { hasSlots: ctx.get('slots') !== undefined, hasConversation: ctx.get('conversation') !== undefined })
