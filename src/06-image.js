@@ -479,7 +479,8 @@
 		 * @param {string} text 剪贴板纯文本
 		 */
 		async function attachTextCard(text) {
-			const name = '粘贴文本-' + pasteStamp() + '.txt'
+			// 名字优先取正文首行/首句（见 src/00-text-name.js），提不出才回退时间戳。
+			const name = textCardName(text)
 			// 文本卡片保存原文供注入；不写盘，也不需要释放。
 			attachFile({
 				id: 'fa' + (++faSeq),

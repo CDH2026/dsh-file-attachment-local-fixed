@@ -1,0 +1,205 @@
+# 接手文档（HANDOFF）
+
+> 给下一个 agent 或未来自己看。只写「现在是什么样」「怎么改」「还剩什么」，不写心路历程。
+> 最后更新：2026-12-05，版本 0.11.1，分支 `feat/zero-copy-and-paste`
+
+---
+
+## 1. 这是什么
+
+`dsh-file-attachment-local-fixed` —— DeepSeek Harness 的文件附件插件。
+基础是 `@wszhoho/dsh-file-attachment` 0.6.2，修掉了它在 DSH 0.2.1-rc.2 上的两处上游缺陷，
+之后自行扩展了图标主题、零拷贝、附件回收、剪贴板文本卡片等。
+
+**仓库**：`git@github.com:CDH2026/dsh-file-attachment-local-fixed.git`
+**本地源码**：`C:\Users\user\.dsh\plugins\dsh-file-attachment-local-fixed`
+**已装到**：`~/.dsh/profiles/desktop`（profile 名 `desktop`）
+**打包件目录**：`~/.dsh/plugins/pkg/`
+
+---
+
+## 2. 目录结构
+
+```
+dsh-file-attachment-local-fixed/
+├── src/                 客户端源码，按职责拆成 13 个模块（见 §3）
+├── lib/
+│   ├── client.js        构建产物：src/ 拼接而成，约 110 KB
+│   ├── index.js         宿主半：webServer 路由、文件落盘、配置读写
+│   └── icon-adapters.js 图标适配器（ES 模块，构建时内联进 client.js）
+├── themes/              图标主题资源，随包发布，宿主按需下发
+│   ├── catalog.json     主题目录（名称/版本/变体/图标数）
+│   ├── material.json    637 图标 · 1393 扩展名 · 3 变体
+│   ├── vscode.json      1777 图标 · 573 扩展名
+│   └── seti.json        169 图标 · 197 扩展名
+├── tools/               构建链 + 一个回归测试（见 §4）
+├── build/               构建中间产物，**不进版本库**
+├── cordis.patch.yml     插件挂载行
+└── package.json
+```
+
+---
+
+## 3. 客户端源码模块（src/，按文件名数字顺序拼接）
+
+| 文件 | 职责 | 改动风险 |
+| --- | --- | --- |
+| `00-platform.js` | `isDesktop()` / `hostPathOf()`，读 preload 的 `__DSH_HOST_PATHS__` | 低 |
+| `00-text-name.js` | 粘贴文本的命名规则（标题提取/清洗/截断） | 低，有测试 |
+| `02-adapters.js` | **自动生成**，源自 `lib/icon-adapters.js`，勿手改 | — |
+| `03-state.js` | 模块级共享状态（bridge、`attachMode`、阈值常量） | 中 |
+| `04-native-attach.js` | 接管原生 📎、`applyConfig()` | 中 |
+| `05-intake.js` | 附件登记/移除/回收、`pruneAttached`、`removeDraftRefs` | **高**，见 §6 |
+| `06-image.js` | 图片缩放、`runBatch` 上传主流程、`onPaste` | **高** |
+| `07-attachment-ui.js` | 附件条 CSS（`.dfa-*` 类） | 低 |
+| `08-icons.js` | 附件条组件、图标渲染、文本卡片 | 中高 |
+| `09-chat-render.js` | 聊天区消息渲染、`@路径` chip、灯箱 | 中 |
+| `10-settings.js` | 设置页（主题/落盘方式/VLM） | 中 |
+| `11-apply.js` | 生命周期入口、槽位注册 | 中 |
+
+> **为什么还拼成一个文件**：客户端模块系统只能加载 `/plugins/<id>/client.js` 一个入口，
+> 无法 import 同包兄弟文件。拆分只改善可维护性，运行时形态不变。
+
+---
+
+## 4. 构建链
+
+```sh
+# 改完 src/ 下任意模块后重建
+node tools/build-client.mjs
+
+# 重建图标主题（需要先准备 build/vendor 下的 4 个上游包，见 .gitignore 注释）
+node tools/build-themes.mjs build/vendor build/themes
+node tools/emit-themes.mjs build/themes themes
+
+# 命名规则回归测试
+node tools/test-text-name.mjs
+```
+
+`tools/` 里保留的 8 个文件都是长期需要的；此前 20+ 个一次性重构脚本已删除。
+
+**打包安装**：
+```sh
+cd ~/.dsh/plugins/dsh-file-attachment-local-fixed
+pnpm pack && mv dsh-file-attachment-local-fixed-<ver>.tgz ~/.dsh/plugins/pkg/
+dsh plugin --profile desktop add file:<tgz 绝对路径>
+```
+版本号**必须递增**，否则 pnpm 会跳过重装。
+
+---
+
+## 5. 已完成能力
+
+| 能力 | 说明 |
+| --- | --- |
+| 拖拽/粘贴/📎 上传 | 不限文件类型，目录拒绝 |
+| 附件条 | 64px 缩略图 / 240×64 文件卡，滚轮横滑 + 边缘箭头 |
+| 图标主题 | 三套内置，设置页切换，缺图标时显示扩展名徽标 |
+| 零拷贝 | 桌面端直接 `@原路径`，不复制；默认开启，可切拷贝 |
+| 附件回收 | `POST /release`，只删 `.dsh-file-attachment/` 内普通文件 |
+| 剪贴板长文本 | >2000 字符转文本卡片，点击注入输入框 |
+| 删除同步 | 删草稿 chip → 卡片消失 |
+| 备选徽标 | 透明背景 + 淡蓝扩展名文字，深色模式换色 |
+
+---
+
+## 6. 已知坑（改代码前必读）
+
+1. **`pruneAttached` / `clearAttachedFor` 会误删无路径条目**
+   文本卡片 `path` 为空、没有 `@引用`，曾被 400ms 轮询当孤儿删掉（表现为「只有提示、卡片消失」）。
+   现已有 `if (e.kind === 'text') continue` 与空 path 跳过。**新增任何无路径条目类型，必须同步加分支。**
+
+2. **`detachFile` 必须在 `requestRelease` 之前调用**
+   `requestRelease` 靠遍历 `attached` 判断「是否还有其它条目共用同一路径」；
+   若不先摘除自己，检查恒为真，回收永远不触发。
+
+3. **`setDraft` 会清空所有 Lexical 节点**
+   移除草稿引用必须走 `shell.insertText('', span)` 按 chip 的 detect span 精确删除，
+   不能用 `setDraft` 重写全文，否则其余 chip 全被拍平。
+
+4. **回收路由的路径前缀校验必须带分隔符**
+   `base + sep` 而非 `base`，否则 `.dsh-file-attachment-evil` 能绕过。
+
+5. **`src/02-adapters.js` 是生成文件**
+   改 `lib/icon-adapters.js`，不要改它；下次构建会覆盖。
+
+6. **构建脚本会剥离 `export` 关键字**
+   `src/` 下模块可写成 ES 模块便于单测，但拼接产物里不能有 `export`。
+
+---
+
+## 7. 未完成的工作
+
+按收益排序。
+
+### A. 文件夹拖入平铺（收益高，难度中低）
+桌面端 `webkitGetAsEntry()` 可拿目录句柄递归展开；浏览器端拿不到（官方文案也承认桌面端限制）。
+重名已有处理（`handleSave` 自动加 `-1`、`-2` 后缀）。
+**注意**：平铺后每个文件都零拷贝，收益被放大，应先做这个。
+
+### B. Office/PDF → Markdown 解析工具（收益最高，难度最高）
+做成 `parse_document(path) -> markdown` 工具，AI 按需调用，与现有 `read` 同型。
+
+关键事实：
+- **`libreoffice-kit.exe`（178 MB）已在应用包内**，`@deepseek-ai/libreoffice-kit` 是官方包
+- 但它是宿主侧二进制，插件能否直接调需验证（可能要经宿主路由代理）
+- OCR 是唯一需额外调研的：`tesseract.js` 纯 JS 精度有限；PaddleOCR 更强但要 Python 环境
+
+建议分工：docx/pptx/xlsx → LibreOffice；PDF 文本层 → pdfjs 或 LibreOffice；扫描件 OCR → 待定。
+
+测试文件（用户已备好，13 个，20KB~20MB）：
+```
+F:\Program Files\VScodeMyCodes\python工作台\测试文件夹行不行\
+  sample_20kb.xlsx  sample_100kb.docx  sample_200kb.epub
+  sample_1mb.xlsx   sample_5mb.pptx    sample_20mb.docx
+  create_*.py（对应的生成脚本）
+```
+
+### C. 拖放遮罩文案（难度中，有冲突）
+官方 `DropOverlay` 文案是「文件或图片拖动到此处即可添加」（locale key `attachment.dropTitle`）。
+当前插件在 capture 阶段**拦截**了它。
+要做需先定：覆盖官方文案，还是让官方文案直接显示。涉及与官方组件争用，需实测。
+
+### D. 上传队列 + 暂停（难度中）
+现在上传是串行等待，没有可暂停的中间态。
+用户要的「暂停上传」语义是：**拷贝模式 + 正在上传中**才有效（已传完的无效）。
+需要先改成并发队列 + 可中断状态机。
+
+### E. 视频/音频播放（已搁置）
+已查明：官方 `documentpreview` 的渲染器清单里**没有**视频音频，`sidebar-browser` 只接受 HTTP(S) URL。
+所以「用 dsh 自带浏览器播放」走不通。将来要做必须自建播放器（`<video>`/`<audio>` + 灯箱扩展）。
+**技术风险**：视频拖进度条需要宿主 `/api/file` 支持 Range（206），未验证。
+
+### F. 引用失效提示（小）
+零拷贝的原文件被移动/删除后引用会失效，目前**无任何提示**。
+考虑：灰化 + 红色波浪线，或加载失败时提示。
+
+---
+
+## 8. 已废弃的设计（不要再做）
+
+| 项 | 原因 |
+| --- | --- |
+| 自定义图标绑定（点预览格换图标） | 需求蔓延；已改为三套完善主题 + 备选徽标 |
+| 图标数据内联进 client.js | 曾让 client.js 涨到 4.21 MB；已改为 `themes/` + 宿主路由下发 |
+| 用 `setDraft` 清理草稿引用 | 会拍平所有 chip |
+| 「点击卡片切换删除线表示暂不发送」 | 判定为假需求（等价于直接删 chip） |
+
+---
+
+## 9. 配置与状态位置
+
+| 项 | 路径 |
+| --- | --- |
+| 用户配置 | `~/.dsh/file-attachment.json`（iconTheme / iconVariant / attachMode / vlm） |
+| 附件落盘 | `<工作区>/.dsh-file-attachment/<日期>/<文件名>` |
+| 插件安装 | `~/.dsh/profiles/desktop/node_modules/dsh-file-attachment-local-fixed` |
+| 打包件 | `~/.dsh/plugins/pkg/dsh-file-attachment-local-fixed-*.tgz` |
+
+**宿主路由**（`lib/index.js`）：
+- `POST /dsh-file-attachment/save` 落盘
+- `POST /dsh-file-attachment/release` 回收
+- `GET  /dsh-file-attachment/config` 读配置
+- `POST /dsh-file-attachment/config` 写配置
+- `GET  /dsh-file-attachment/theme[?id=]` 下发图标主题
+- `POST /dsh-file-attachment/describe` VLM 识图
