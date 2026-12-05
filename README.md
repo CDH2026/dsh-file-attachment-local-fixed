@@ -73,6 +73,21 @@ safeCall('registerRoutes', () => registerRoutes(ctx))
 另外 `registerRoutes` 的守卫由「仅测 `undefined`」加强为同时拦截
 `null` 与缺少 `register` 方法的情况。
 
+## 0.6.5：修复拖拽失败（光标显示红色禁止符）
+
+**症状**：把文件从系统拖入窗口，光标变成红色禁止符，松手没有任何反应。
+
+**根因**：插件以 `priority: -100` 覆盖了官方的 `conversation.input.attachments`
+槽（官方组件为 `ComposerAttachments`）。官方的拖放处理——包括让浏览器**允许投放**
+所必需的 `dragover` → `preventDefault()` 与 `dropEffect` 设置——正是安装在该组件里。
+组件被覆盖后不再挂载，而插件自身只监听了 `dragenter` 与 `drop`，于是 `dragover`
+无人处理：浏览器拒绝投放，`drop` 事件永不派发。0.6.3 可用是因为当时该槽仍由官方
+组件占位。
+
+**修复**：补登 document 级 capture 监听 `dragover`，回调内 `preventDefault()`，
+并按输入桥可用性设置 `dropEffect`（可接受为 `copy`，否则 `none`），行为与官方
+`drop-events.js` 对齐。
+
 ## 0.6.4：附件卡片换成官方样式 + 修复移除引用连带失效
 
 ### 4. 附件条与文件卡改为复刻官方 UI
