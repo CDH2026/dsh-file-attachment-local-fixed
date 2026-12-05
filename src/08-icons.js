@@ -419,41 +419,6 @@
 			return { observer, timer }
 		}
 
-		/**
-		 * 判定当前这一帧是否处于"发送流程"。
-		 *
-		 * 这是本插件历史上最贵的一个判断：写错过两次，每次都把用户刚上传的文件删光。
-		 *
-		 * 难点在于「草稿里的 chip 清空」有两种完全相反的成因：
-		 *   发送 → 文件已被那条消息引用，**绝不能删**
-		 *   手动全选删除 → 文件成了孤儿，**应该删**
-		 * 而快照上两者长得一模一样（occurrences 都是空）。
-		 *
-		 * 唯一可靠的区分信号是 phase：发送时会短暂进入 submitting/adjudicating。
-		 * 但那个窗口只有几十毫秒，轮询几乎必然错过 —— 所以必须"记住"曾经见过。
-		 *
-		 * 曾经的两个错误：
-		 *   1. 只看当帧 phase → 几乎永远判不出发送
-		 *   2. 每次见到 chip 就把记忆清掉 → 清空发生时记忆必然是空的
-		 * 两次的结果都一样：发送被当成手动删除，文件全被回收。
-		 *
-		 * @param {object} memo 跨帧记忆 { submittedAt:number }
-		 * @param {string} phase 当前 phase
-		 * @param {number} now 当前时间戳
-		 * @param {number} windowMs 记忆窗口
-		 * @returns {{ sending: boolean, recentlySubmitted: boolean }}
-		 */
-		function computeSending(memo, phase, now, windowMs) {
-			if (phase === 'submitting' || phase === 'adjudicating') {
-				// 见到发送流程：记一笔时间戳。**不要因为"草稿里有 chip"而清除它。**
-				memo.submittedAt = now
-				return { sending: true, recentlySubmitted: true }
-			}
-			const recent = typeof memo.submittedAt === 'number' && memo.submittedAt !== 0
-				&& (now - memo.submittedAt) < windowMs
-			return { sending: recent, recentlySubmitted: recent }
-		}
-
 		function FaAttachments() {
 			const [, force] = react.useState(0)
 			react.useEffect(() => {
@@ -501,49 +466,49 @@
 					el.removeEventListener('scroll', updateEdges)
 				}
 			})
-			// 发送后清空 vs 用户手动删光：这两件事在快照上看起来一样（occ 变空），
-			// 但语义完全相反 —— 前者文件已被消息引用（不能删），后者是孤儿（该删）。
+			// 发送后清空 vs 用户手动删光：这两件事在快照上完全一样（occurrences 变空），
+			// 但语义相反 —— 前者文件已被那条消息引用（不能删），后者是孤儿（该删）。
 			//
-			// 判定"发送"不能只看当帧 phase：submitting 的窗口只有几十毫秒，
-			// 400ms 轮询几乎必然错过；而一旦错过，就只能靠"之前见过 submitting"
-			// 这个记忆。曾经的实现每次 tick 只要草稿里有 chip 就把记忆重置为
-			// plain —— 于是清空发生时记忆永远是空的，sending 恒为 false，
-			// 发送被当成"手动删光"，文件全被回收（0.18.0 的事故）。
+			// **这里是本插件踩坑最多的地方，结论是：不要试图区分它们。**
 			//
-			// 正确做法：见过 submitting/adjudicating 就在 submittedAt 里记一笔，
-			// 之后一个时间窗内 occ 变空都算发送。窗口外才认为是手动删除。
+			// 调查结论（读 dsh composer 源码 + 审计日志实证）：
+			//   普通发送走 SubmitMachine 的 beginDetached 路径，它把 phase 直接设成
+			//   "plain" —— 只有命令型发送（/xxx）才会经过 submitting/adjudicating。
+			//   也就是说 phase 里**根本不存在**"普通发送中"这个状态，
+			//   任何依赖 phase 的判据都必然失败（0.18.0/0.18.1 两次都是这样翻车的）。
+			//
+			//   而快照的字段只有 draftRev / phase / occurrences / queue，
+			//   没有任何"刚发送过"的标记可用。
+			//
+			// 所以采取**保守策略**：草稿清空时一律只摘卡片、保留文件。
+			// 代价是用户"手动全选删除 chip"会留下孤儿副本 —— 这是可接受的：
+			//   孤儿只占空间、可被后续清理，而误删会让用户发出去的文件变成死链，
+			//   甚至让刚上传成功的附件凭空消失。两害相权，宁可留孤儿。
+			//
+			// 真正的回收只发生在**用户明确表达"不要了"**的时刻：
+			//   - 点卡片上的 ×（releaseEntry）
+			//   - 换成文本卡片后点填入（text-card-inject）
+			//   - 宿主侧按 mtime 的定期清理（可后续加）
 			const hadOcc = react.useRef(false)
-			const submittedAt = react.useRef(0)
-			// 发送流程的记忆窗口：比一次正常发送（含模型 adjudicating）宽，
-			// 又不能长到把"发完很久后手动删 chip"误判成发送。
-			const SUBMIT_MEMORY_MS = 15000
 			react.useEffect(() => {
 				const tick = () => {
 					const snap = readShellSnapshot(bridge.shell)
 					const occ = snap && Array.isArray(snap.occurrences) ? snap.occurrences : null
 					const sid = bridge.sessionId
 					if (occ === null || sid === '') return
-					const phase = snap && typeof snap.phase === 'string' ? snap.phase : 'plain'
-					const now = Date.now()
-					// 判定逻辑抽成纯函数（computeSending），便于单测覆盖这次事故。
-					const memo = { submittedAt: submittedAt.current }
-					const verdict = computeSending(memo, phase, now, SUBMIT_MEMORY_MS)
-					submittedAt.current = memo.submittedAt
-					const sending = verdict.sending
 					const has = occ.length > 0
 					if (has) {
 						hadOcc.current = true
-					} else if (hadOcc.current) {
-						hadOcc.current = false
-						if (sending) {
-							// 真发送：文件已被那条消息引用，只摘卡片，绝不删文件。
-							submittedAt.current = 0
-							clearAttachedFor(sid)
-							return
-						}
-						// 非发送的 occ 清空 = 用户手动删光 chip → 走下面的回收。
+						// 草稿里还有 chip：正常的引用同步（只在确定丢引用时摘卡）
+						pruneAttached(sid, occ, true)
+						return
 					}
-					pruneAttached(sid, occ, sending)
+					// 草稿清空：可能是发送，也可能是手动全选删除。
+					// **无法可靠区分 → 一律当成发送处理：摘卡片、保留文件。**
+					if (hadOcc.current) {
+						hadOcc.current = false
+						clearAttachedFor(sid)
+					}
 				}
 				let unsubscribe = null
 				try {
@@ -558,6 +523,7 @@
 					if (typeof unsubscribe === 'function') { try { unsubscribe() } catch (err) { /* 忽略 */ } }
 				}
 			}, [])
+
 
 			const sid = bridge.sessionId
 			const entries = Array.from(attached.values()).filter(e => {

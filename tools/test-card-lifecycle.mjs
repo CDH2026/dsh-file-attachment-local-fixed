@@ -409,24 +409,24 @@ await check('草稿被清空（发送）时不按引用消失回收文件', asyn
   })
 })
 
-await check('手动删光所有 chip（非发送）→ 孤儿文件必须回收', async () => {
+await check('手动删光所有 chip：卡片移除但【保留文件】（保守策略，宁可留孤儿）', async () => {
   await withFresh(async (probe, log) => {
     probe.bridge.shell = makeShell('')
     probe.bridge.sessionId = 's1'
-    const p = 'C:/ws/.dsh-file-attachment/2026-12-05/orphan.md'
+    const p = 'C:/ws/.dsh/file-attachment/2026-12-05/orphan.md'
     probe.attachFile({ id: 'f1', name: 'orphan.md', path: p, isImage: false, url: null, size: 10, sessionId: 's1' })
-    // 先让它在草稿里被看见
-    probe.pruneAttached('s1', [{ clipboardText: '@' + p, offset: 0, length: 3 }], false)
+    probe.pruneAttached('s1', [{ clipboardText: '@' + p, offset: 0, length: 3 }], true)
     assert.equal(probe.attached.size, 1)
-    // 用户全选退格把 chip 都删了 —— 这**不是**发送，sending=false
-    probe.pruneAttached('s1', [], false)
+    // 草稿彻底清空。无法区分'发送'和'全选删除'（dsh 的 phase 对普通发送恒为 plain），
+    // 因此一律保守：摘卡片，不删文件。
+    probe.pruneAttached('s1', [], true)
     await new Promise((r) => setTimeout(r, 220))
-    probe.pruneAttached('s1', [], false)
-    assert.equal(probe.attached.size, 0, '手动删光 chip 后卡片应移除')
-    await new Promise((r) => setTimeout(r, 20))
-    assert.ok(log.some((c) => c.url === '/dsh-file-attachment/release'),
-      '手动删光不是发送，孤儿副本必须回收（这正是附件池残留的成因）')
-  })
+    probe.pruneAttached('s1', [], true)
+    assert.equal(probe.attached.size, 0, '草稿清空后卡片应移除')
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal(log.filter((c) => c.url === '/dsh-file-attachment/release').length, 0,
+      '草稿清空一律保留文件：误删不可逆，孤儿只占空间（0.18.0 的教训）')
+})
 })
 
 await check('发送后立即清空 occ：绝不回收（0.18.0 十二个文件全删事故）', async () => {

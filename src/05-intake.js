@@ -217,21 +217,20 @@
 				changed = true
 			}
 			if (changed) emitAttached()
-			// occ 为空时，**只有确证不是发送**才回收：
-			//   - sending=true（phase 处于提交中，或刚见过提交）→ 文件已被消息引用，保留
-			//   - 还有条目处于 uploading → 内容可能刚落盘，别急着删
-			// 这条判断曾经写成 `if (occ.length === 0 && sending === true) return`，
-			// 而 sending 因上一层的记忆被过早清除而恒为 false，
-			// 于是发送被当成"手动删光"，12 个刚上传成功的文件当场全删（0.18.0 事故）。
-			// 现在把条件反过来：**空草稿默认不回收**，除非明确判定为用户手动删除。
-			if (occ.length === 0) {
-				if (sending === true) return
-				// sending 未知（调用方没传）时也保守保留，宁可留一个待清理的副本，
-				// 也不能把用户刚发出去的文件弄没。
-				if (sending === void 0 || sending === null) return
-				const uploading = [...attached.values()].some((x) => x.status === 'uploading')
-				if (uploading) return
-			}
+			// ---- 什么时候才真正删文件 ----
+			//
+			// 历史教训：这里曾按 "是否正在发送" 决定删不删，而那个判据在普通发送下
+			// 永远为 false（dsh 的 phase 对普通发送恒为 plain，见 08-icons.js 的说明），
+			// 结果每次发送都把用户刚上传的文件全删掉（0.18.0/0.18.1 两次事故）。
+			//
+			// 现在的原则：**只有草稿里确实还有别的 chip 时，才认为被丢掉的那个是
+			// 用户主动删掉的引用**（他在有内容的情况下动手删了某一条）。
+			// 草稿彻底清空时无法区分"发送"和"全选删除"，一律保守：只摘卡片、不删文件。
+			// 孤儿副本可以由后续的按 mtime 清理兜底，而误删是不可逆的。
+			if (occ.length === 0) return
+			// 还有条目正在上传时也先不删：内容可能刚落盘，状态尚未稳定。
+			const uploading = [...attached.values()].some((x) => x.status === 'uploading')
+			if (uploading) return
 			for (const e of doomed) {
 				try { requestRelease(e.path, 'pruneAttached:chip-removed') } catch (err) { /* 忽略：回收失败不影响清理 */ }
 			}
