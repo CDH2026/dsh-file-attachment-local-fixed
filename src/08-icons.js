@@ -142,11 +142,21 @@
 			})
 		}
 		// 官方移除按钮：18px 圆形，悬停卡片时出现（CSS 控制），触摸设备常显
+		//
+		// 只接受**真实用户点击**（ev.isTrusted）。历史上审计日志出现过 reason=card-x
+		// 但用户坚称没点叉的情况——正常浏览器事件是不可伪造的，所以这一层能挡住
+		// 程序化合成的事件（例如父级 onClick 冒泡、或测试/自动化误触）。
 		function FaRemoveButton(onClick, title) {
 			const label = title !== void 0 ? title : '移除'
 			return react.createElement('button', {
 				type: 'button', className: 'dfa-remove', title: label, 'aria-label': label,
-				onClick: (ev) => { if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation(); onClick() },
+				onClick: (ev) => {
+					if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation()
+					if (ev && typeof ev.preventDefault === 'function') ev.preventDefault()
+					// isTrusted 为 false 说明不是真人点出来的 → 忽略，避免误删附件。
+					if (ev && ev.isTrusted === false) return
+					onClick()
+				},
 			},
 				react.createElement('svg', { width: 12, height: 12, viewBox: '0 0 12 12', fill: 'none', 'aria-hidden': true },
 					react.createElement('path', { d: 'M2.4 2.4 9.6 9.6M9.6 2.4 2.4 9.6', stroke: 'currentColor', strokeWidth: '1.6', strokeLinecap: 'round' }),
@@ -262,7 +272,11 @@
 					// 移除：清草稿引用 → 摘除条目 → 回收独占副本（顺序见 HANDOFF §6.2）。
 					// 文本卡片从不插 @引用，因此不需要扫草稿（sweepDraft=false）：
 					// 让它去扫只会白跑，还可能误删用户手工输入的、恰好指向同名 .txt 的引用。
-					const onRemove = () => { releaseEntry(e, e.kind !== 'text', 'card-x') }
+					// 移除：先清草稿里指向它的 @chip，再摘卡片，最后回收副本。
+					// 顺序见 HANDOFF §6.2（不先摘自己，requestRelease 永远判定"还有人用"）。
+					// 注：审计日志里 card-x 曾被误报为"用户点叉"而实际是事件冒泡——
+					// FaRemoveButton 里已做真实点击校验，这里只管执行。
+					const onRemove = () => { releaseEntry(e, 'card-x') }
 					if (e.isImage && e.url) {
 						// 缩略图点击放大：openLightbox 定义在后面的模块里，函数声明会提升，
 						// 调用时机（用户点击）远晚于模块求值，因此这里直接引用是安全的。
@@ -287,6 +301,12 @@
 					}
 					// 文本卡片：不插引用，点击把全文另起一行注入输入框；注入后卡片消失并回收副本。
 					// meta 行显示操作提示与体积，让"点了会发生什么"一眼可见。
+					// 文本卡片：点击把正文「就地替换」@path chip。
+					//
+					// 为什么连 chip 和文件一起清掉：填入之后草稿里已经有了可编辑的正文，
+					// 再留着 @路径 就是对同一份内容的重复引用；文件也成了没人需要的副本。
+					// 用户若之后又想把正文变回卡片，剪切再粘贴即可（会重新落盘建卡）。
+					// 所以「去 chip + 写正文 + 删卡片 + 删文件」是一个连贯动作。
 					if (e.kind === 'text') {
 						const injectText = () => {
 							const shell = bridge.shell
@@ -296,54 +316,28 @@
 							}
 							const snap = readShellSnapshot(shell)
 							// 发送进行中不动草稿：此刻插入的文字会落在正在提交的草稿上。
-							// runBatch 有同样的 phase 前置检查，这里保持一致。
 							const phase = snap === void 0 || snap === null ? 'plain' : snap.phase
 							if (phase !== 'plain' && phase !== 'command' && phase !== 'claimed') {
 								announce('输入框正忙')
 								return
 							}
-							const cur = snap && typeof snap.draft === 'string' ? snap.draft : ''
-							// 另起一行：当前草稿非空且不以换行结尾时补一个换行。
-							const lead = cur === '' || cur.endsWith('\n') ? '' : '\n'
-							const payload = lead + e.text
-							try {
-								// 必须走 insertText 而不是 setDraft：setDraft 会 root.clear() 后重建段落，
-								// 草稿里已有的 @引用 chip 会被全部拍平成纯文本（HANDOFF §6.3）。
-								// 插入点取 caretSpan()（detect 坐标），与 runBatch 插入 chip 同款。
-								if (typeof shell.insertText === 'function') {
-									let span
-									if (typeof shell.caretSpan === 'function') {
-										const cs = shell.caretSpan()
-										span = { draftRev: snap.draftRev, start: cs.start, end: cs.end }
-									} else {
-										span = { draftRev: snap.draftRev, start: snap.draft.length, end: snap.draft.length }
-									}
-									const ok = shell.insertText(payload, span)
-									if (ok === false) {
-										announce('填入失败')
-										return
-									}
-								} else if (typeof shell.setDraft === 'function') {
-									// 兜底：无 insertText 的旧宿主才整篇重写（会拍平 chip，属已知代价）
-									shell.setDraft(cur + payload)
-								} else {
-									announce('输入框不可用')
-									return
-								}
-							} catch (err) {
-								announce('填入失败')
-								return
-							}
-							// 内容已进草稿 → 卡片使命结束。移除卡片并回收落盘副本
-							// （同一文件若还被别的卡片共用，requestRelease 会因计数>0 而保留）。
-							// 不弹「已填入输入框」：文字已经出现在输入框里，用户看得见，
-							// 再说一遍纯属噪音。
-							releaseEntry(e, false, 'text-card-inject')
+							const text = typeof e.text === 'string' ? e.text : ''
+							// 1) 先把指向它的 @chip 换成正文（不是留着 chip 再追加）。
+							//    一次操作完成「引用 → 正文」的替换，草稿里不会同时出现两者。
+							let replaced = false
+							try { replaced = replaceDraftRefWithText(e.path, text) } catch (err) { replaced = false }
+							// 2) 没换成（宿主无 insertText 等）→ 追加正文兜底，保证内容一定进得去。
+							if (replaced !== true) appendTextBlockToDraft(text)
+							// 3) 卡片消失 + 副本删除（草稿已无引用，文件没有存在理由了）。
+							detachFile(e.id)
+							try { requestRelease(e.path, 'text-card-inject', 'file') } catch (err) { /* 忽略 */ }
 						}
 						return react.createElement('div', {
 							key: e.id,
 							className: 'dfa-card dfa-text-card',
-							title: '点击把内容填入输入框',
+							title: '点击把内容填入输入框（卡片与文件会一并移除）',
+							// 整卡点击 = 填入。× 按钮内部先 stopPropagation，
+							// 所以点叉不会冒泡到这里触发两次操作。
 							onClick: injectText,
 							role: 'button',
 							tabIndex: 0,

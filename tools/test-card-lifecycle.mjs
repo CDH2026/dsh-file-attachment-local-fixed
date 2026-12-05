@@ -116,7 +116,7 @@ function loadWithProbe(fetchLog) {
   const probe =
     '\n\t\tglobalThis.__DFA_PROBE__ = { attachFile, attached, detachFile, releaseEntry, ' +
     'requestRelease, findAttachedByPath, pruneAttached, clearAttachedFor, attachTextCard, ' +
-    'emitAttached, isManagedCopy, bridge, saveFileToHost };\n\t\t'
+    'replaceDraftRefWithText, appendTextBlockToDraft, emitAttached, isManagedCopy, bridge, saveFileToHost };\n\t\t'
   const marker = '\n\t\texports.apply = apply'
   const idx = tail.lastIndexOf(marker)
   assert.ok(idx > 0, '未找到 factory 的 exports.apply 语句')
@@ -149,6 +149,9 @@ function loadWithProbe(fetchLog) {
         return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: { removed: true } }) })
       }
       if (url === '/dsh-file-attachment/save') {
+        if (globalThis.__DFA_FAIL_SAVE__ === true) {
+          return Promise.resolve({ json: () => Promise.resolve({ ok: false, error: 'forced failure' }) })
+        }
         const path = 'C:/ws/.dsh-file-attachment/2026-12-05/' + body.name
         return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: { path, size: 100, name: body.name } }) })
       }
@@ -173,7 +176,9 @@ function loadWithProbe(fetchLog) {
     if (name === 'react') return makeReact()
     throw new Error('未知依赖：' + name)
   })
-  return globalThis.__DFA_PROBE__
+  const pr = globalThis.__DFA_PROBE__
+  pr.testFailSave = (v) => { globalThis.__DFA_FAIL_SAVE__ = v === true }
+  return pr
 }
 
 // ---- 假的输入机 shell：记录调用，可模拟 chip 与草稿 ----
@@ -215,35 +220,71 @@ await check('client.js 可以被求值并暴露内部函数', async () => {
 
 // 每个用例都重新求值模块，拿到干净的 attached Map
 async function withFresh(fn) {
+  // 每个用例都从干净状态开始：上个用例可能打开了落盘失败开关
+  globalThis.__DFA_FAIL_SAVE__ = false
   const probe = loadWithProbe(fetchLog)
   fetchLog.length = 0
   await fn(probe, fetchLog)
 }
 
-await check('点「填入到输入框」：内容进草稿 + 卡片消失 + 副本回收 + 不用 setDraft', async () => {
-  await withFresh(async (probe, log) => {
-    const shell = makeShell('前置文字')
+await check('粘贴文本 = 普通文件卡：落盘 + 插 @path chip + 建卡', async () => {
+  await withFresh(async (probe) => {
+    const shell = makeShell('')
     probe.bridge.shell = shell
     probe.bridge.sessionId = 's1'
     await probe.attachTextCard('长文本内容'.repeat(50))
     assert.equal(probe.attached.size, 1, '卡片未登记')
     const entry = [...probe.attached.values()][0]
     assert.equal(entry.kind, 'text')
-    assert.ok(entry.path !== '', '文本卡片应当落盘（path 非空）')
-    // 模拟点击：复用组件里的注入逻辑不现实（需要 React 渲染），
-    // 这里直接走等价的两步——insertText 注入 + releaseEntry，并断言语义一致。
-    const snap = shell.state.getSnapshot()
-    const cs = shell.caretSpan()
-    const ok = shell.insertText('\n长文本内容', { draftRev: snap.draftRev, start: cs.start, end: cs.end })
-    assert.equal(ok, true)
-    probe.releaseEntry(entry, false)
-    assert.equal(probe.attached.size, 0, '卡片应当消失')
+    assert.ok(entry.path !== '', '文本卡片必须落盘（path 非空）')
+    // 关键：和文件卡一样插 @path chip —— 这是发送检测/删chip同步/回收能复用同一套逻辑的前提
+    assert.equal(shell._calls.insertReference.length, 1, '文本卡片必须插入 @path chip')
+    const ref = shell._calls.insertReference[0].ref
+    assert.ok(ref.clipboardText.indexOf('@') === 0, 'chip 必须带 @路径')
+    assert.ok(ref.clipboardText.indexOf(entry.path) >= 0, 'chip 路径必须指向落盘文件')
+  })
+})
+
+await check('点「填入」：chip 换成正文 + 卡片消失 + 文件删除', async () => {
+  await withFresh(async (probe, log) => {
+    const shell = makeShell('')
+    probe.bridge.shell = shell
+    probe.bridge.sessionId = 's1'
+    await probe.attachTextCard('长文本内容'.repeat(50))
+    const entry = [...probe.attached.values()][0]
+    // 模拟编辑器真实状态：草稿里有一个该路径的 chip
+    shell._state.draft = '记住 '
+    shell._state.occurrences = [{ clipboardText: '@' + entry.path, offset: 3, length: entry.path.length + 1 }]
+    shell._calls.insertText.length = 0
+    const replaced = probe.replaceDraftRefWithText(entry.path, '正文内容')
+    assert.equal(replaced, true, '应当把 chip 就地替换为正文')
+    assert.equal(shell._calls.insertText.length, 1, '必须走 insertText（不能用 setDraft）')
     assert.equal(shell._calls.setDraft.length, 0, '不得使用 setDraft（会拍平其它 chip）')
-    assert.equal(shell._calls.insertText.length, 1, '应当走 insertText')
-    assert.ok(shell._state.draft.startsWith('前置文字'), '原草稿内容必须保留')
-    // 等 release 的 fetch 落地
-    await new Promise((r) => setTimeout(r, 10))
-    assert.ok(log.some((c) => c.url === '/dsh-file-attachment/release'), '应当请求回收副本')
+    // 填入后：卡片消失 + 文件回收（这是一个连贯动作）
+    probe.releaseEntry(entry, 'text-card-inject')
+    assert.equal(probe.attached.size, 0, '卡片应当消失')
+    await new Promise((r) => setTimeout(r, 20))
+    const rel = log.filter((c) => c.url === '/dsh-file-attachment/release')
+    assert.equal(rel.length, 1, '应当回收该副本')
+    assert.equal(JSON.parse(rel[0].opts.body).path, entry.path)
+  })
+})
+
+await check('落盘失败 → 正文以代码块追加到输入框，不建卡片', async () => {
+  await withFresh(async (probe) => {
+    const shell = makeShell('')
+    probe.bridge.shell = shell
+    probe.bridge.sessionId = 's1'
+    // 让 save 失败：把 fetch 换成永远失败的实现（由 withFresh 的 fetchLog 关闭开关）
+    const savedFetch = globalThis.__dfaSavedFetch || null
+    probe.testFailSave(true)
+    await probe.attachTextCard('这段文本应该进输入框' + 'x'.repeat(2100))
+    assert.equal(probe.attached.size, 0, '落盘失败不应建卡片')
+    assert.equal(shell._calls.setDraft.length, 0, '不得使用 setDraft')
+    assert.equal(shell._calls.insertText.length, 1, '应当插入到输入框')
+    const payload = shell._calls.insertText[0].text
+    assert.ok(payload.indexOf('```') >= 0, '必须用代码块包裹，实际：' + payload.slice(0, 40))
+    assert.ok(payload.indexOf('这段文本应该进输入框') >= 0, '正文必须保留')
   })
 })
 
@@ -253,7 +294,7 @@ await check('叉掉卡片：卡片消失 + 副本回收', async () => {
     probe.bridge.sessionId = 's1'
     await probe.attachTextCard('内容'.repeat(300))
     const entry = [...probe.attached.values()][0]
-    probe.releaseEntry(entry, false)
+    probe.releaseEntry(entry, "test")
     assert.equal(probe.attached.size, 0)
     await new Promise((r) => setTimeout(r, 10))
     assert.ok(log.some((c) => c.url === '/dsh-file-attachment/release'), '叉掉必须回收')
@@ -316,7 +357,7 @@ await check('同一段文本重复粘贴：不重复建卡', async () => {
   })
 })
 
-await check('发送后：所有卡片都消失，但只删文本卡的文件', async () => {
+await check('发送后：所有卡片都消失，且一个文件都不删', async () => {
   await withFresh(async (probe, log) => {
     probe.bridge.shell = makeShell('')
     probe.bridge.sessionId = 's1'
@@ -328,13 +369,10 @@ await check('发送后：所有卡片都消失，但只删文本卡的文件', a
     // 发送意味着这一轮草稿结束：附件条不该留着上一轮的任何东西
     assert.equal(probe.attached.size, 0, '发送后所有卡片都必须消失（含文本卡）')
     await new Promise((r) => setTimeout(r, 20))
+    // 用户决策：发送后文件一律保留 —— 已发出的消息里是 @绝对路径，删了就是死链。
+    // 文本卡片现在也插 @path 并被真正发送出去，所以它同样属于「已发出」的文件。
     const releases = log.filter((c) => c.url === '/dsh-file-attachment/release')
-    // 文件卡的副本必须保留：已发出的消息里就是那个 @路径
-    const fileReleased = releases.some((c) => JSON.parse(c.opts.body).path === filePath)
-    assert.equal(fileReleased, false, '文件卡的副本绝不能删：已发出的消息仍引用它')
-    // 文本卡从未发送出去，副本应当回收以释放空间
-    assert.equal(releases.length, 1, '应当回收且仅回收文本卡的副本')
-    assert.equal(JSON.parse(releases[0].opts.body).entryKind, 'text', '回收的必须是文本卡')
+    assert.equal(releases.length, 0, '发送后不得回收任何文件，实际回收了 ' + releases.length + ' 个')
   })
 })
 

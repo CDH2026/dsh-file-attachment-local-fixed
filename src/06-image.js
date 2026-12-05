@@ -494,16 +494,19 @@
 			void attachTextCard(text)
 		}
 		/**
-		 * 把一大段剪贴板文本挂成文本卡片。
+		 * 把一大段剪贴板文本挂成卡片。
 		 *
-		 * 与文件卡片的区别：**不插 @引用**（草稿保持干净），但会按需落盘一份 .txt 到
-		 * 工作区 `.dsh-file-attachment/<日期>/`，让长文本成为工作区里真实可读的文件。
-		 * 点击卡片才把全文注入输入框；注入后卡片消失并回收该副本（见 releaseEntry）。
+		 * **它不是特殊物种：就是一次普通的 .txt 文件附着。**
+		 * 做成卡片而不是直接贴进输入框，唯一目的是不让 18KB 正文灌进输入框干扰打字
+		 * ——不是"暂存备忘"，更不是"等你决定要不要用"。
 		 *
-		 * 落盘是"卡片存活即存在"的语义：
-		 *   - 叉掉卡片 / 草稿侧无引用 → 回收（releaseEntry / pruneAttached）
-		 *   - 点填入 → 卡片消失 + 回收（内容已在草稿里）
-		 *   - 发送完成 → 回收（clearAttachedFor）
+		 * 因此它和拖入文件的链路完全一致：
+		 *   落盘 → 插 @path chip → 附件条登记卡片
+		 * 于是发送检测（occurrences 由有→无）、删 chip 同步、去重、回收
+		 * 全部复用同一套逻辑，不需要任何 `kind === 'text'` 分支。
+		 *
+		 * 落盘失败时不建卡片，改为把正文以代码块**追加到输入框末尾**，
+		 * 保证内容不丢（用户仍可正常编辑与发送）。
 		 *
 		 * @param {string} text 剪贴板纯文本
 		 */
@@ -511,32 +514,66 @@
 			// 名字优先取正文首行/首句（见 src/00-text-name.js），提不出才回退时间戳。
 			const name = textCardName(text)
 			const sid = bridge.sessionId
-			// 同一份文本重复粘贴：已经有卡片就不重复建卡，也不重复落盘。
-			// 文本卡片没有 @引用，无法靠路径去重，因此这里按 kind+name+text 判等。
-			for (const e of attached.values()) {
-				if (e.kind !== 'text') continue
-				if (sid !== '' && e.sessionId !== '' && e.sessionId !== sid) continue
-				if (e.name === name && e.text === text) {
-					announce('这段文本已经在卡片里了')
-					return
-				}
-			}
-			// 落盘：路径是卡片存在的凭据，也是回收的依据。
-			// 保存失败（宿主不可用等）不阻塞卡片：降级成纯内存卡片，此时 path 为空、
-			// 不参与回收（isManagedCopy('') 为 false），内容仍可注入。
-			let path = ''
-			let size = text.length
+			const shell = bridge.shell
+			// 落盘：路径是卡片存在的凭据，也是插 chip / 回收的依据。
+			let saved = null
 			try {
 				const bytes = new TextEncoder().encode(text)
-				size = bytes.length
-				if (size > MAX_BYTES) throw new Error('size')
-				const res = await saveFileToHost(name, bytesToBase64(bytes), sid)
-				path = res.path
-				if (typeof res.size === 'number' && res.size > 0) size = res.size
+				if (bytes.length > MAX_BYTES) throw new Error('size')
+				saved = await saveFileToHost(name, bytesToBase64(bytes), sid)
 			} catch (err) {
 				if (typeof console !== 'undefined' && console.warn) console.warn('[dsh-file-attachment] text card save failed', err)
-				announce('文本卡片未能落盘，内容仍可填入')
+				saved = null
 			}
+			// 落盘失败 → 降级：正文以代码块追加到输入框末尾，不建卡片。
+			// 此时等价于"原生粘贴"，内容不丢，也不会产生无人引用的孤儿文件。
+			if (saved === null || typeof saved.path !== 'string' || saved.path === '') {
+				appendTextBlockToDraft(text)
+				return
+			}
+			const path = saved.path
+			const size = typeof saved.size === 'number' && saved.size > 0 ? saved.size : text.length
+			// 同一路径已在附件条里 → 不重复建卡（拷贝模式下宿主会按内容去重返回同一路径）。
+			if (findAttachedByPath(path, sid) !== null) {
+				announce('这段文本已经在附件条里了')
+				return
+			}
+			if (shell === null || typeof shell.insertReference !== 'function') {
+				announce('输入框不可用')
+				return
+			}
+			// 与 runBatch 插 chip 的流程保持一致：先补分隔空格，再按 caretSpan 插入。
+			const m = formatMention(path, false)
+			const clipboardText = m !== undefined ? m : '@' + path
+			const snap = readShellSnapshot(shell)
+			if (snap !== void 0 && typeof snap.draft === 'string' && snap.draft !== ''
+				&& !isSpace(snap.draft.charCodeAt(snap.draft.length - 1))) {
+				const leadSpan = { draftRev: snap.draftRev, start: snap.draft.length, end: snap.draft.length }
+				if (typeof shell.insertText === 'function') {
+					try { shell.insertText(' ', leadSpan) } catch (err) { /* 忽略：补空格失败不阻塞插入 */ }
+				}
+			}
+			const snap2 = readShellSnapshot(shell)
+			let span
+			if (typeof shell.caretSpan === 'function') {
+				try {
+					const cs = shell.caretSpan()
+					span = { draftRev: snap2.draftRev, start: cs.start, end: cs.end }
+				} catch (err) {
+					span = { draftRev: snap2.draftRev, start: snap2.draft.length, end: snap2.draft.length }
+				}
+			} else {
+				span = { draftRev: snap2.draftRev, start: snap2.draft.length, end: snap2.draft.length }
+			}
+			const ok = shell.insertReference({ source: 'reference', ref: clipboardText, label: name, appearance: 'file', clipboardText }, span)
+			if (!ok) {
+				// chip 没插进去 → 这张卡片就没有引用，留着会变成孤儿。
+				// 撤回副本，并把正文降级写进输入框末尾，内容不丢。
+				try { requestRelease(path, 'text-card-insert-failed', 'file') } catch (err) { /* 忽略 */ }
+				appendTextBlockToDraft(text)
+				return
+			}
+			// 成功不提示：卡片本身就是反馈。
 			attachFile({
 				id: 'fa' + (++faSeq),
 				name,
@@ -548,8 +585,45 @@
 				size,
 				sessionId: sid,
 			})
-			// 成功不提示：卡片本身就是反馈。只有落盘失败（内容还在、文件没写入）
-			// 这种"和用户预期不一致"的情况才值得说一句。
+		}
+		/**
+		 * 把正文以代码块追加到输入框末尾（落盘失败 / 插 chip 失败时的降级路径）。
+		 *
+		 * 为什么不直接 setDraft：那会把草稿里已有的 @引用 chip 全部拍平成纯文本
+		 * （HANDOFF §6.3）。这里同样走 insertText + caretSpan。
+		 *
+		 * @param {string} text 正文
+		 */
+		function appendTextBlockToDraft(text) {
+			const shell = bridge.shell
+			if (shell === null) { announce('输入框不可用，文本未能插入'); return }
+			const snap = readShellSnapshot(shell)
+			const phase = snap === void 0 || snap === null ? 'plain' : snap.phase
+			if (phase !== 'plain' && phase !== 'command' && phase !== 'claimed') { announce('输入框正忙，文本未能插入'); return }
+			const cur = snap && typeof snap.draft === 'string' ? snap.draft : ''
+			const lead = cur === '' || cur.endsWith('\n') ? '' : '\n'
+			const payload = lead + '```\n' + text + '\n```'
+			try {
+				if (typeof shell.insertText === 'function') {
+					let span
+					if (typeof shell.caretSpan === 'function') {
+						const cs = shell.caretSpan()
+						span = { draftRev: snap.draftRev, start: cs.start, end: cs.end }
+					} else {
+						span = { draftRev: snap.draftRev, start: snap.draft.length, end: snap.draft.length }
+					}
+					if (shell.insertText(payload, span) === false) { announce('文本未能插入输入框'); return }
+				} else if (typeof shell.setDraft === 'function') {
+					shell.setDraft(cur + payload)
+				} else {
+					announce('输入框不可用，文本未能插入')
+					return
+				}
+			} catch (err) {
+				announce('文本未能插入输入框')
+				return
+			}
+			announce('文本已以代码块形式插入输入框')
 		}
 
 		// shell.overlay 槽：frame-wide 浮动层（官方定位：badge / toast / status pill）。

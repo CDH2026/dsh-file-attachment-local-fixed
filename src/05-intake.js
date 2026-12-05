@@ -97,57 +97,46 @@
 		 * 再请求回收——否则 requestRelease 遍历 attached 时永远能看见自己。
 		 *
 		 * @param {object} e 附件条目
-		 * @param {boolean} [sweepDraft] 是否顺带清掉草稿里指向它的 @引用
 		 * @param {string} [reason] 触发原因（写进审计日志）
 		 */
-		function releaseEntry(e, sweepDraft, reason) {
+		function releaseEntry(e, reason) {
 			if (e === null || e === void 0) return
-			if (sweepDraft === true) {
-				try { removeDraftRefs(e.path) } catch (err) { /* 忽略：引用清理失败不阻塞移除 */ }
-			}
-			const entryKind = e.kind === 'text' ? 'text' : (e.isImage ? 'image' : 'file')
+			try { removeDraftRefs(e.path) } catch (err) { /* 忽略：引用清理失败不阻塞移除 */ }
+			const entryKind = e.isImage ? 'image' : 'file'
 			detachFile(e.id)
 			try { requestRelease(e.path, reason || 'releaseEntry', entryKind) } catch (err) { /* 忽略：回收失败不阻塞移除 */ }
 		}
 
 
+
 		/**
-		 * 发送完成后的清理。
+		 * 发送完成后的清理：卡片全部消失，**文件一个都不删**。
 		 *
-		 * **所有卡片都必须消失**——发送意味着这一轮草稿结束了，附件条不该留着上一轮的东西。
-		 * 但"卡片消失"和"文件删除"是两件事，必须分开判断：
+		 * 发送后草稿清空、occurrences 归零，但**那条已发出的消息里仍是 `@绝对路径`**。
+		 * 删了它，聊天记录里就留下永久失效的链接——用户刚发出去的东西反而打不开。
+		 * 「草稿里没有引用了」≠「没人再需要这个文件」，发送恰恰是它对文件产生长期依赖的时刻。
 		 *
-		 *   文件 / 图片卡片：草稿里插过 `@绝对路径`，**那条已发出的消息里就是这个路径**。
-		 *     删了它，聊天记录里就留下永久失效的链接，用户刚发出去的东西反而打不开。
-		 *     → 只摘卡片，**保留文件**。（这正是 0.12.0 出过的事故。）
-		 *
-		 *   文本卡片：从不插 `@引用`，正文没进过草稿，所以这次发送**并没有把它发出去**。
-		 *     用户既然发了消息，这张没被采用的卡片就该清理掉——连同它落盘的副本，
-		 *     否则工作区里会永久堆着没人引用的 .txt。这就是回收要解决的"空间占用"。
-		 *     → 摘卡片 + **删除文件**。
+		 * 回收只发生在**用户主动否认**的两个动作：
+		 *   1. 发送前点卡片上的 ×
+		 *   2. 发送前把草稿里的 chip 删掉（且草稿里还有别的 chip，证明不是发送）
+		 * 这两条都由 releaseEntry / pruneAttached 处理。
 		 *
 		 * @param {string} sid 会话 id
 		 */
 		function clearAttachedFor(sid) {
 			let changed = false
-			const textDoomed = []
 			for (const [id, e] of attached) {
 				if (e.sessionId !== sid) continue
 				attached.delete(id)
 				changed = true
-				// 只有文本卡片的副本可以删：它没被发出去。
-				if (e.kind === 'text') textDoomed.push(e)
 			}
 			if (changed) emitAttached()
-			// 先全部摘除再回收：requestRelease 需要看到"其余条目已不在"，才能判定独占。
-			for (const e of textDoomed) {
-				try { requestRelease(e.path, 'clearAttachedFor:send-text', 'text') } catch (err) { /* 忽略 */ }
-			}
 		}
 		// 草稿侧删除同步：occ 为当前草稿的 chip 投影；某卡片路径已无对应 @引用 chip 时移除该卡片。
 		// 只比对 clipboardText（chip 投影为 @路径 / @"路径"），避免误删仍在草稿中的条目。
 		//
-		// 回收条件里有一个 `occ.length > 0` 的硬前提：草稿里**还有别的 chip**，
+		// 前提：**所有附件（含粘贴文本）都会插 @引用**，所以这里不再区分条目类型。
+		// 回收条件里有一个 `occ.length > 0` 的硬前提：草稿里还有别的 chip，
 		// 说明这是一次「删掉其中某个引用」的手工操作，而不是发送导致的整体清空。
 		// occ 为空时一律不回收——那可能刚刚发出去一条消息，见 clearAttachedFor 的说明。
 		function pruneAttached(sid, occ) {
@@ -162,10 +151,7 @@
 			const doomed = []
 			for (const [id, e] of attached) {
 				if (e.sessionId !== sid) continue
-				// 文本卡片从不插 @引用，草稿里永远看不到它，所以它不参与本判定。
-				// （它的清理由 clearAttachedFor / releaseEntry 负责，见各自的说明。）
-				if (e.kind === 'text') continue
-				// 没有路径的条目同样不该按引用判定。
+				// 没有路径的条目不该按引用判定（正常情况下不会有）。
 				if (typeof e.path !== 'string' || e.path === '') continue
 				const plain = '@' + e.path
 				const quoted = '@"' + e.path + '"'
@@ -182,7 +168,7 @@
 			if (changed) emitAttached()
 			// 只有「草稿里还有其它 chip」时，才把被删引用的副本当成用户主动放弃而回收。
 			// occ 为空说明很可能是发送清空，此时回收会删掉刚发出消息所引用的文件
-			// （发送路径由 clearAttachedFor 处理，它只删文本卡片的副本）。
+			// （发送路径由 clearAttachedFor 处理，它只摘卡片不删文件）。
 			if (occ.length === 0) return
 			for (const e of doomed) {
 				try { requestRelease(e.path, 'pruneAttached:chip-removed', e.isImage ? 'image' : 'file') } catch (err) { /* 忽略：回收失败不影响清理 */ }
@@ -207,6 +193,51 @@
 				if (o.offset + o.length <= clipIndex) shift += o.length - 1
 			}
 			return clipIndex - shift
+		}
+		/**
+		 * 把草稿里指向某路径的 @chip **就地替换为正文文本**。
+		 *
+		 * 与 removeDraftRefs 的区别：那个是删除（替换为空串），这个是把 chip 节点
+		 * 换成一整段文本。用于文本卡片的「填入到输入框」——替换完成后草稿里
+		 * 只有可编辑正文，不再有指向已删文件的 @路径。
+		 *
+		 * 只换第一个匹配（一张卡片对应一个 chip）。
+		 *
+		 * @param {string} path 附件绝对路径
+		 * @param {string} text 正文
+		 * @returns {boolean} 是否成功替换（false 时调用方应走追加兜底）
+		 */
+		function replaceDraftRefWithText(path, text) {
+			const shell = bridge.shell
+			if (shell === null || typeof shell.insertText !== 'function') return false
+			if (typeof path !== 'string' || path === '') return false
+			const plain = '@' + path
+			const quoted = '@"' + path + '"'
+			const snap = readShellSnapshot(shell)
+			if (snap === null || snap === void 0 || typeof snap.draft !== 'string') return false
+			if (snap.phase === 'adjudicating' || snap.phase === 'submitting') return false
+			const occ = Array.isArray(snap.occurrences) ? snap.occurrences : []
+			let target = null
+			for (let i = 0; i < occ.length; i++) {
+				const o = occ[i]
+				if (o === null || typeof o !== 'object') continue
+				if (typeof o.clipboardText !== 'string' || typeof o.offset !== 'number') continue
+				if (o.clipboardText !== plain && o.clipboardText !== quoted) continue
+				target = o
+				break
+			}
+			if (target === null) return false
+			const start = faDetectIndexOf(snap, target.offset)
+			// chip 在 detect 文本里只占 1 个字符（U+FFFC）。
+			// 后面若跟着插入时补的分隔空格，一并吃掉：正文自带换行，不需要额外空格。
+			let end = start + 1
+			const tail = target.offset + target.length
+			if (snap.draft.charCodeAt(tail) === 32) end += 1
+			try {
+				return shell.insertText(text, { draftRev: snap.draftRev, start, end }) !== false
+			} catch (err) {
+				return false
+			}
 		}
 		function removeDraftRefs(path) {
 			const shell = bridge.shell
