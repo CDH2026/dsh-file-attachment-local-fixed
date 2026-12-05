@@ -73,6 +73,35 @@ safeCall('registerRoutes', () => registerRoutes(ctx))
 另外 `registerRoutes` 的守卫由「仅测 `undefined`」加强为同时拦截
 `null` 与缺少 `register` 方法的情况。
 
+## 0.6.4：附件卡片换成官方样式 + 修复移除引用连带失效
+
+### 4. 附件条与文件卡改为复刻官方 UI
+
+样式来源是本机 `app.asar` 内的 `@deepseek-ai/dsh-client-ui-attachment`：
+
+| 官方位置 | 复刻内容 |
+| --- | --- |
+| `FileCard` 模块（类前缀 `GjTS2W_`） | 240×64 文件卡、`.5px` 描边、`--dsw-radius-lg` 16px 圆角、14px/500 文件名、12px 三色 meta |
+| `AttachmentRail`（类前缀 `Mrat-G_`） | 横向单行、10px 间距、滚动条隐藏、64×64 缩略图、18px 圆形移除按钮（悬停出现，触摸设备常显） |
+| `FileTypeIcon` + 主题令牌 | 28px 文档图形（官方 `AA`/`z8` 路径），按扩展名取色：代码/HTML/Markdown 蓝 `#4176e6`、Word `#5686fe`、PDF 红 `#ec1313`、PPT 琥珀 `#f59e0b`、Excel 绿 `#22c55e`、图片紫 `rgb(139,118,246)` |
+
+实现方式：CSS 原文复制进 `lib/client.js`（类前缀改 `dfa-`）并在 `apply()` 中幂等注入
+`<style data-plugin-css="dsh-file-attachment-local-fixed">`；组件仍用 `react.createElement`，
+不依赖 dsh 内部包。文件卡 meta 采用官方 `fileSizeText` 格式（`1.5KB`，单位无空格）。
+
+### 5. 修复：移除一个附件卡导致其余 @引用 chip 失效
+
+**症状**：草稿里有多个蓝色 @引用 chip 时，点任意卡片的 ×，其余 chip 全部变成不可用。
+
+**根因**：旧实现用 `shell.setDraft(去掉子串的全文)` 清理引用，而 `setDraft` 的实现是
+`root.clear()` 后按行重建纯文本段落——所有 chip 节点被拍平为普通文本。
+
+**修复**：改为按 chip 的 detect span 精确删除。每个 chip 在 detect 文本中只占 1 个字符
+（`U+FFFC`），投影偏移与 detect 偏移的换算为
+`detect = clip − Σ(此前 chip 的 (clipLength−1))`；据此调用 `shell.insertText('', span)`，
+走编辑器 `replaceText` 只删该节点，其余 chip 不受影响。无 chip 可匹配（纯文本 @路径）时
+同样用 span 替换；仅当宿主没有 `insertText` 才回退到 `setDraft`。
+
 ## 安装
 
 ```sh
