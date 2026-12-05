@@ -16,6 +16,7 @@
 //   5. release 仍有 refs 时保留文件；refs=0 时删除并清索引
 //   6. 索引指向的文件被手工删除后，再次保存能自愈
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { readFile, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -259,6 +260,35 @@ await check('并行 handleSave 同名不同内容：互不覆盖', async () => {
     const got = await readFile(results[i].path, 'utf8')
     assert.ok(got.startsWith('content-'), '内容必须是写入的那份，实际：' + got)
   }
+})
+
+await check('reserve 带指纹：同内容同名第二次直接复用（0.20.1 去重回归）', async () => {
+  const content = b64('dedupe-by-hash')
+  const h = createHash('sha256').update(Buffer.from('dedupe-by-hash')).digest('hex')
+  const r1 = await api.handleReserve(A, { name: 'hash.txt', hash: h })
+  assert.equal(r1.pending, true, '首次应新建占位')
+  await api.handleFill(A, { path: r1.path, data: content })
+  // 第二次：同一指纹同名
+  const r2 = await api.handleReserve(A, { name: 'hash.txt', hash: h })
+  assert.equal(r2.deduped, true, '同指纹同名应复用，不应产生 -1 副本')
+  assert.equal(r2.path, r1.path, '必须返回同一路径')
+  assert.equal(r2.pending, false, '复用时不需再 fill')
+})
+
+await check('reserve 无指纹时保持旧行为（不误判重复）', async () => {
+  const r1 = await api.handleReserve(A, { name: 'nohash.txt' })
+  const r2 = await api.handleReserve(A, { name: 'nohash.txt' })
+  assert.notEqual(r1.path, r2.path, '没有指纹就无法去重，应各自独立')
+})
+
+await check('reserve 指纹命中但文件已被删 → 重新创建', async () => {
+  const h = createHash('sha256').update(Buffer.from('gone')).digest('hex')
+  const r1 = await api.handleReserve(A, { name: 'gone.txt', hash: h })
+  await api.handleFill(A, { path: r1.path, data: b64('gone') })
+  await api.handleRelease(A, r1.path, { refs: 0 })
+  const r2 = await api.handleReserve(A, { name: 'gone.txt', hash: h })
+  assert.equal(r2.deduped !== true, true, '文件没了就不能复用')
+  assert.equal(r2.pending, true)
 })
 
 for (const dir of roots) await rm(dir, { recursive: true, force: true })

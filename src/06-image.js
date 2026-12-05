@@ -518,9 +518,21 @@
 				if (plan.useZeroCopy) continue
 				reserveJobs.push((async () => {
 					try {
-						const reserved = await reserveFileOnHost(plan.baseName, bridge.sessionId)
+						// 先读字节算指纹：宿主据「指纹+文件名」判断能否复用已有副本。
+						// 这样"同名同内容"在上传阶段就合并，不会先建占位再靠 -1 后缀区分。
+						let hash = ''
+						try {
+							const buf = await plan.it.file.arrayBuffer()
+							hash = await sha256Hex(new Uint8Array(buf))
+						} catch (err) {
+							hash = '' // 算不出指纹就退化成不去重，功能不受影响
+						}
+						plan.hash = hash
+						const reserved = await reserveFileOnHost(plan.baseName, bridge.sessionId, hash)
 						if (typeof reserved.path !== 'string' || reserved.path === '') throw new Error('占位返回缺少 path')
 						plan.savedPath = reserved.path
+						// 命中去重索引时宿主直接返回已有路径（pending:false）—— 内容已在，不必再 fill。
+						plan.alreadyFilled = reserved.deduped === true || reserved.pending === false
 					} catch (err) {
 						plan.error = err
 					}
@@ -583,7 +595,8 @@
 					}
 					inserted += 1
 					const entryId = 'fa' + (++faSeq)
-					const uploading = !plan.useZeroCopy
+					// 上传中只发生在"内容还没写入"的占位；命中去重的路径内容已经在了。
+					const uploading = !plan.useZeroCopy && plan.alreadyFilled !== true
 					attachFile({
 						id: entryId,
 						name,

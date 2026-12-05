@@ -368,6 +368,34 @@
 			}
 		}
 
+		/**
+		 * 计算一段字节的内容指纹（SHA-256 十六进制）。
+		 *
+		 * 用途：在 reserve（占位）之前就把指纹告诉宿主，
+		 * 让"同名同内容"在上传阶段就直接复用已有副本，
+		 * 而不是先建一个空占位、事后才靠 `-1/-2` 区分。
+		 *
+		 * 优先用 WebCrypto（127.0.0.1 / https 都是安全上下文）；
+		 * 极端情况下（不可用）返回空串，宿主会退化成"不去重"，
+		 * 功能不受影响，只是多出一份副本。
+		 *
+		 * @param {Uint8Array} bytes 内容
+		 * @returns {Promise<string>} 十六进制摘要，失败时 ''
+		 */
+		async function sha256Hex(bytes) {
+			try {
+				const subtle = typeof crypto !== 'undefined' && crypto !== null ? crypto.subtle : null
+				if (subtle === null || typeof subtle.digest !== 'function') return ''
+				const buf = await subtle.digest('SHA-256', bytes)
+				const arr = new Uint8Array(buf)
+				let out = ''
+				for (let i = 0; i < arr.length; i += 1) out += arr[i].toString(16).padStart(2, '0')
+				return out
+			} catch (err) {
+				return ''
+			}
+		}
+
 		// ---- 宿主调用：统一走 postJson 解 { ok, value } 信封 ----
 		/**
 		 * POST 一个 JSON 请求并解包 { ok, value } 信封。
@@ -411,8 +439,8 @@
 		 * 再后台 fill 写入真实内容。这样"上传耗时"与"草稿绑定"解耦：
 		 * 上传期间用户改草稿/发送/全选删除，都不会让已开始的这条上传变成孤儿。
 		 */
-		async function reserveFileOnHost(fileName, sessionId) {
-			return postJson('/dsh-file-attachment/reserve', { name: fileName, sessionId })
+		async function reserveFileOnHost(fileName, sessionId, hash) {
+			return postJson('/dsh-file-attachment/reserve', { name: fileName, sessionId, hash: typeof hash === 'string' ? hash : '' })
 		}
 		/**
 		 * 把内容填进预留的占位路径。
