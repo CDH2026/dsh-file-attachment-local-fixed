@@ -336,8 +336,9 @@
 							}
 							// 内容已进草稿 → 卡片使命结束。移除卡片并回收落盘副本
 							// （同一文件若还被别的卡片共用，requestRelease 会因计数>0 而保留）。
+							// 不弹「已填入输入框」：文字已经出现在输入框里，用户看得见，
+							// 再说一遍纯属噪音。
 							releaseEntry(e, false)
-							announce('已填入输入框')
 						}
 						return react.createElement('div', {
 							key: e.id,

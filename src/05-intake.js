@@ -96,27 +96,41 @@
 			try { requestRelease(e.path) } catch (err) { /* 忽略：回收失败不阻塞移除 */ }
 		}
 
+		/**
+		 * 发送完成后的清理：只摘卡片，**绝不回收文件**。
+		 *
+		 * 这是本插件最容易写错、也最伤人的一处。发送后草稿里已经没有任何 @引用，
+		 * 但那条**已发出的消息**里仍然是一个 `@绝对路径`。如果在这里调用
+		 * requestRelease，宿主就把文件删了 —— 聊天记录里留下一个永久失效的路径，
+		 * 用户刚才发出去的东西反而打不开了。
+		 *
+		 * 「草稿里没有引用了」≠「没人再需要这个文件」。发送恰恰是它对文件
+		 * 产生长期依赖的那一刻。因此本函数只做 detach。
+		 *
+		 * 回收只发生在两种**用户主动否认**的场景（见 releaseEntry / pruneAttached）：
+		 *   1. 发送前点卡片上的 ×
+		 *   2. 发送前把草稿里的 chip 删掉（且草稿里还有别的 chip，证明不是发送）
+		 *
+		 * @param {string} sid 会话 id
+		 */
 		function clearAttachedFor(sid) {
 			let changed = false
-			const doomed = []
 			for (const [id, e] of attached) {
 				if (e.sessionId !== sid) continue
 				// 文本卡片不插 @引用，发送与它无关：草稿清空既不代表内容已送达，
-				// 也不该吞掉用户还没点「填入」的文本。它的生命周期只由
-				// 「点填入」或「叉掉」两条用户动作终结（见 releaseEntry）。
+				// 也不该吞掉用户还没点「填入」的文本。
 				if (e.kind === 'text') continue
 				attached.delete(id)
-				doomed.push(e)
 				changed = true
 			}
 			if (changed) emitAttached()
-			// 先全部摘除再回收：requestRelease 需要看到"其余条目已不在"，才能判定独占。
-			for (const e of doomed) {
-				try { requestRelease(e.path) } catch (err) { /* 忽略：回收失败不影响清理 */ }
-			}
 		}
 		// 草稿侧删除同步：occ 为当前草稿的 chip 投影；某卡片路径已无对应 @引用 chip 时移除该卡片。
 		// 只比对 clipboardText（chip 投影为 @路径 / @"路径"），避免误删仍在草稿中的条目。
+		//
+		// 回收条件里有一个 `occ.length > 0` 的硬前提：草稿里**还有别的 chip**，
+		// 说明这是一次「删掉其中某个引用」的手工操作，而不是发送导致的整体清空。
+		// occ 为空时一律不回收——那可能刚刚发出去一条消息，见 clearAttachedFor 的说明。
 		function pruneAttached(sid, occ) {
 			const live = new Set()
 			for (let i = 0; i < occ.length; i++) {
@@ -136,14 +150,20 @@
 				if (typeof e.path !== 'string' || e.path === '') continue
 				const plain = '@' + e.path
 				const quoted = '@"' + e.path + '"'
-				if (live.has(plain) || live.has(quoted) || live.has(e.path)) continue
+				if (live.has(plain) || live.has(quoted) || live.has(e.path)) { e.seen = true; e.misses = 0; continue }
+				// 还没在草稿里见过它 → 可能 chip 尚未落进投影，再等几轮，别急着判死。
+				if (e.seen !== true) continue
+				e.misses = (e.misses || 0) + 1
+				// 连续 3 轮（约 1.2s）都没见到才认定用户删了引用，容忍编辑器投影的抖动。
+				if (e.misses < 3) continue
 				attached.delete(id)
 				doomed.push(e)
 				changed = true
 			}
 			if (changed) emitAttached()
-			// 用户在草稿里删掉了 chip（或直接清空草稿）→ 对应卡片已消失，
-			// 它独占的落盘副本也必须跟着回收，否则就是没人引用的垃圾文件。
+			// 只有「草稿里还有其它 chip」时，才把被删引用的副本当成用户主动放弃而回收。
+			// occ 为空说明很可能是发送清空，此时回收会删掉刚发出消息所引用的文件。
+			if (occ.length === 0) return
 			for (const e of doomed) {
 				try { requestRelease(e.path) } catch (err) { /* 忽略：回收失败不影响清理 */ }
 			}

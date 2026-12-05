@@ -449,16 +449,18 @@
 					if (typeof console !== 'undefined' && console.error) console.error('[dsh-file-attachment] item failed', { name: it && it.name, isImage: it && it.isImage, error: err instanceof Error ? (err.message + '\n' + (err.stack || '')) : String(err) })
 				}
 			}
+			// 成功路径**一律不弹提示**：卡片出现在附件条上就是最好的确认，
+			// 再弹一个 toast 只是噪音（尤其拖入多个文件时会连成一串）。
+			// 只有「用户以为做成了、实际没做成」才需要说话：纯重复、纯失败、纯目录。
 			if (inserted === 0) {
-				if (duplicate > 0 && failed === 0) { announce('已在附件条里（已去重）'); return }
+				if (duplicate > 0 && failed === 0) { announce('已在附件条里'); return }
 				if (dirRejected > 0 && failed === 0) { announce('不支持拖入目录'); return }
 				announce('文件处理失败')
 				return
 			}
-			const notes = [inserted + ' 个已插入']
-			if (duplicate > 0) notes.push(duplicate + ' 个重复已去重')
-			if (failed > 0) notes.push(failed + ' 个已跳过')
-			if (duplicate > 0 || failed > 0) announce(notes.join(' · '))
+			// 部分成功：说清楚哪些没进来，但别把"已插入 N 个"这种废话再念一遍。
+			if (failed > 0) announce(failed + ' 个文件未能添加')
+			else if (duplicate > 0) announce(duplicate + ' 个已在附件条里')
 		}
 
 		// document 级 drop（capture）：保证先于图片路径的 document 级 bubble 监听器执行
@@ -533,7 +535,7 @@
 				if (typeof res.size === 'number' && res.size > 0) size = res.size
 			} catch (err) {
 				if (typeof console !== 'undefined' && console.warn) console.warn('[dsh-file-attachment] text card save failed', err)
-				announce('已作为文本卡片加入（未能落盘）')
+				announce('文本卡片未能落盘，内容仍可填入')
 			}
 			attachFile({
 				id: 'fa' + (++faSeq),
@@ -546,7 +548,8 @@
 				size,
 				sessionId: sid,
 			})
-			if (path !== '') announce('已作为文本卡片加入（' + Math.round(size / 1024) + ' KB）')
+			// 成功不提示：卡片本身就是反馈。只有落盘失败（内容还在、文件没写入）
+			// 这种"和用户预期不一致"的情况才值得说一句。
 		}
 
 		// shell.overlay 槽：frame-wide 浮动层（官方定位：badge / toast / status pill）。

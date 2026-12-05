@@ -260,16 +260,24 @@ await check('叉掉卡片：卡片消失 + 副本回收', async () => {
   })
 })
 
-await check('草稿里 chip 被删：pruneAttached 移除卡片并回收', async () => {
+await check('草稿里删掉 chip：卡片消失并回收（草稿还有别的 chip）', async () => {
   await withFresh(async (probe, log) => {
     probe.bridge.shell = makeShell('')
     probe.bridge.sessionId = 's1'
-    probe.attachFile({ id: 'f1', name: 'a.md', path: 'C:/ws/.dsh-file-attachment/2026-12-05/a.md', isImage: false, url: null, size: 10, sessionId: 's1' })
+    const p = 'C:/ws/.dsh-file-attachment/2026-12-05/a.md'
+    probe.attachFile({ id: 'f1', name: 'a.md', path: p, isImage: false, url: null, size: 10, sessionId: 's1' })
     assert.equal(probe.attached.size, 1)
-    // 草稿里没有任何指向该路径的引用 → 视为已删除
-    probe.pruneAttached('s1', [])
-    assert.equal(probe.attached.size, 0, '无引用的卡片应当被移除')
-    await new Promise((r) => setTimeout(r, 10))
+    // 先让它在草稿里被看见
+    probe.pruneAttached('s1', [
+      { clipboardText: '@' + p, offset: 0, length: 3 },
+      { clipboardText: '@C:/ws/.dsh-file-attachment/2026-12-05/x.md', offset: 10, length: 3 },
+    ])
+    assert.equal(probe.attached.size, 1)
+    // 用户删掉 a.md 的 chip，x.md 还在 → 连续 3 轮后移除并回收
+    const others = [{ clipboardText: '@C:/ws/.dsh-file-attachment/2026-12-05/x.md', offset: 0, length: 3 }]
+    for (let i = 0; i < 3; i += 1) probe.pruneAttached('s1', others)
+    assert.equal(probe.attached.size, 0, '连续无引用的卡片应当被移除')
+    await new Promise((r) => setTimeout(r, 20))
     assert.ok(log.some((c) => c.url === '/dsh-file-attachment/release'), 'prune 移除后必须回收')
   })
 })
@@ -308,7 +316,7 @@ await check('同一段文本重复粘贴：不重复建卡', async () => {
   })
 })
 
-await check('发送后 clearAttachedFor 清掉文件卡但保留文本卡', async () => {
+await check('发送后 clearAttachedFor：清卡片但绝不回收文件', async () => {
   await withFresh(async (probe, log) => {
     probe.bridge.shell = makeShell('')
     probe.bridge.sessionId = 's1'
@@ -318,8 +326,56 @@ await check('发送后 clearAttachedFor 清掉文件卡但保留文本卡', asyn
     probe.clearAttachedFor('s1')
     assert.equal(probe.attached.size, 1, '文件卡随发送清空，文本卡保留')
     assert.equal([...probe.attached.values()][0].kind, 'text')
-    await new Promise((r) => setTimeout(r, 10))
-    assert.ok(log.some((c) => c.url === '/dsh-file-attachment/release'), '清掉的文件卡必须回收')
+    await new Promise((r) => setTimeout(r, 20))
+    // 核心断言：刚发出去的消息里还引用着这个文件，删了就是永久死链。
+    assert.equal(log.filter((c) => c.url === '/dsh-file-attachment/release').length, 0,
+      '发送后绝不能回收：已发出的消息仍指向该文件')
+  })
+})
+
+await check('草稿被清空（发送）时不按引用消失回收文件', async () => {
+  await withFresh(async (probe, log) => {
+    probe.bridge.shell = makeShell('')
+    probe.bridge.sessionId = 's1'
+    probe.attachFile({ id: 'f1', name: 'sent.md', path: 'C:/ws/.dsh-file-attachment/2026-12-05/sent.md', isImage: false, url: null, size: 10, sessionId: 's1' })
+    // 模拟发送后：草稿清空，occurrences 为空
+    probe.pruneAttached('s1', [])
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(log.filter((c) => c.url === '/dsh-file-attachment/release').length, 0,
+      'occ 为空视为发送，不能回收')
+  })
+})
+
+await check('用户手工删 chip（草稿里还有别的 chip）才回收', async () => {
+  await withFresh(async (probe, log) => {
+    probe.bridge.shell = makeShell('')
+    probe.bridge.sessionId = 's1'
+    const p = 'C:/ws/.dsh-file-attachment/2026-12-05/del.md'
+    probe.attachFile({ id: 'f1', name: 'del.md', path: p, isImage: false, url: null, size: 10, sessionId: 's1' })
+    // 第一轮：在草稿里见到它（seen=true）
+    probe.pruneAttached('s1', [
+      { clipboardText: '@' + p, offset: 0, length: 3 },
+      { clipboardText: '@C:/ws/.dsh-file-attachment/2026-12-05/other.md', offset: 10, length: 3 },
+    ])
+    assert.equal(probe.attached.size, 1, '仍在草稿里的卡片不能被删')
+    // 之后用户把 del.md 的 chip 删了，但 other.md 还在 → 连续 3 轮后回收
+    const others = [{ clipboardText: '@C:/ws/.dsh-file-attachment/2026-12-05/other.md', offset: 0, length: 3 }]
+    for (let i = 0; i < 3; i += 1) probe.pruneAttached('s1', others)
+    assert.equal(probe.attached.size, 0, '连续 3 轮无引用应移除卡片')
+    await new Promise((r) => setTimeout(r, 20))
+    assert.ok(log.some((c) => c.url === '/dsh-file-attachment/release'), '手工删引用应回收副本')
+  })
+})
+
+await check('刚插入尚未进投影的条目不会被立刻判孤儿', async () => {
+  await withFresh(async (probe) => {
+    probe.bridge.shell = makeShell('')
+    probe.bridge.sessionId = 's1'
+    const p = 'C:/ws/.dsh-file-attachment/2026-12-05/fresh.md'
+    probe.attachFile({ id: 'f1', name: 'fresh.md', path: p, isImage: false, url: null, size: 10, sessionId: 's1' })
+    // chip 还没出现在投影里（seen=false），即便草稿里有别的 chip 也不能判死
+    probe.pruneAttached('s1', [{ clipboardText: '@C:/ws/.dsh-file-attachment/2026-12-05/x.md', offset: 0, length: 3 }])
+    assert.equal(probe.attached.size, 1, '从未见过引用的条目必须给足宽限期')
   })
 })
 
@@ -327,10 +383,17 @@ await check('零拷贝路径（不在附件目录）不回收', async () => {
   await withFresh(async (probe, log) => {
     probe.bridge.shell = makeShell('')
     probe.bridge.sessionId = 's1'
-    probe.attachFile({ id: 'f1', name: 'orig.md', path: 'D:/my/own/orig.md', isImage: false, url: null, size: 10, sessionId: 's1' })
-    probe.pruneAttached('s1', [])
+    const p = 'D:/my/own/orig.md'
+    probe.attachFile({ id: 'f1', name: 'orig.md', path: p, isImage: false, url: null, size: 10, sessionId: 's1' })
+    // 先让它见过引用，再模拟手工删除 + 草稿里还有别的 chip
+    probe.pruneAttached('s1', [
+      { clipboardText: '@' + p, offset: 0, length: 3 },
+      { clipboardText: '@D:/my/own/other.md', offset: 10, length: 3 },
+    ])
+    const others = [{ clipboardText: '@D:/my/own/other.md', offset: 0, length: 3 }]
+    for (let i = 0; i < 3; i += 1) probe.pruneAttached('s1', others)
     assert.equal(probe.attached.size, 0)
-    await new Promise((r) => setTimeout(r, 10))
+    await new Promise((r) => setTimeout(r, 20))
     assert.equal(log.filter((c) => c.url === '/dsh-file-attachment/release').length, 0, '零拷贝原文件绝不能删')
   })
 })
