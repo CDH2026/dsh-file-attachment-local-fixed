@@ -1,4 +1,15 @@
-# build/ 是 tools/build-icons.mjs 从 npm 包 material-icon-theme 生成的中间产物，
-# 已被 tools/assemble-client.mjs 内联进 lib/client.js；不进版本库，避免 1.6 MB JSON 跟着提交。
-# 复现：node tools/build-icons.mjs <material-icon-theme 解包目录> build/icons.json
+# build/ 是 themes/ 的构建中间产物（上游 vendor 解包目录 + 转换结果），
+# 不进版本库；themes/ 才是随插件发布、由宿主路由下发的资源。
+#
+# 重建 themes/ 的流程（在插件根目录执行）：
+#   1. 把四个上游包解包到 build/vendor/<name>/package：
+#        material-icon-theme          (npm: material-icon-theme)
+#        iconify-vscode-icons         (npm: @iconify-json/vscode-icons)
+#        vscode-icons-js              (npm: vscode-icons-js，提供关联表)
+#        seti-ui                      (npm: seti-ui)
+#   2. node tools/build-themes.mjs build/vendor build/themes
+#   3. node tools/emit-themes.mjs build/themes themes
+#
+# 改动 src/ 下的客户端源码后重新拼装：
+#   4. node tools/build-client.mjs
 build/

@@ -73,6 +73,64 @@ safeCall('registerRoutes', () => registerRoutes(ctx))
 另外 `registerRoutes` 的守卫由「仅测 `undefined`」加强为同时拦截
 `null` 与缺少 `register` 方法的情况。
 
+## 0.10.0：主题数据移出文件 + 客户端源码拆分
+
+0.9.0 把三套主题内联进 `lib/client.js`，文件涨到 **4.21 MB**。这是把「自包含」理解错了：
+自包含应当指**插件包内自带资源**，而不是把所有资源压进一个文件。本版改正两件事。
+
+### 13. 主题改为插件内资源，运行期按需下发
+
+```
+dsh-file-attachment-local-fixed/
+├── lib/client.js        112 KB  ← 只有代码
+├── lib/index.js          37 KB
+└── themes/              3.8 MB  ← 主题作为独立资源存在
+    ├── catalog.json            供货目录（名称/版本/许可/变体/图标数）
+    ├── material.json           637 图标 · 1393 扩展名 · 3 变体
+    ├── vscode.json            1777 图标 ·  420 扩展名
+    └── seti.json               169 图标 ·   97 扩展名
+```
+
+宿主新增只读路由 `GET /dsh-file-attachment/theme[?id=<id>]`：
+
+- 返回目录 + 指定主题体（缺省为 `catalog.json` 的 `defaultTheme`）
+- 只服务目录里存在的 id，**拒绝路径穿越**（`../package` 之类的 id 直接不匹配）
+- 主题体按 id 缓存，重启后首次读取才走磁盘
+
+客户端首次渲染图标时 `fetch` 一次，之后走内存缓存。主题到达后通过订阅机制
+通知已挂载视图重渲染，因此历史消息里的图标也会补上。
+
+**收益**：`client.js` 从 4.21 MB 降到 112 KB；主题可单独替换而不必重新打包 JS；
+用户导入第三方主题只需往 `themes/` 放文件并登记目录。
+
+### 14. 客户端源码拆分（解决上帝文件）
+
+`lib/client.js` 之前是 4000+ 行的单体文件。现在源码按职责拆到 `src/`：
+
+| 文件 | 职责 | 大小 |
+| --- | --- | --- |
+| `01-themes.js` | 主题加载、订阅、预热 | 3.4 KB |
+| `02-adapters.js` | 图标适配器（provider 接口） | 7.1 KB |
+| `03-state.js` | 模块级共享状态 | 2.4 KB |
+| `04-native-attach.js` | 接管 dsh 原生 📎 上传入口 | 8.8 KB |
+| `05-intake.js` | 拖放/粘贴入口与通知广播 | 7.6 KB |
+| `06-image.js` | 图片缩放、base64、宿主保存 | 26 KB |
+| `07-attachment-ui.js` | 附件条样式与组件 | 4.4 KB |
+| `08-icons.js` | 图标渲染（只依赖适配器） | 11.8 KB |
+| `09-chat-render.js` | 聊天区用户消息渲染 | 16.5 KB |
+| `10-settings.js` | 设置页（主题/变体/预览/绑定） | 16.7 KB |
+| `11-apply.js` | 生命周期入口、槽位注册 | 7.4 KB |
+
+`tools/build-client.mjs` 按文件名数字顺序把它们拼回单一模块——因为**客户端模块系统
+只能加载一个文件**，无法 import 同包兄弟文件。拆分改善的是可维护性，不改变运行时形态。
+
+改任意一个功能只需动对应的一个文件：
+
+```sh
+# 改完 src/ 下某模块后
+node tools/build-client.mjs
+```
+
 ## 0.8.0：图标适配器 + 三套变体 + 不限类型 + 绑定额外图标
 
 ### 9. 图标层抽象为适配器（换库不再改渲染代码）

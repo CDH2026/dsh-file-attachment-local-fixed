@@ -1,0 +1,35 @@
+// 由 tools/split-client.mjs 从单体 client.js 拆出；构建期由 tools/build-client.mjs 按序拼回。
+// 拆分只影响可维护性，运行时仍是单一模块（客户端模块系统不支持 import 同包兄弟文件）。
+
+		// ---- 模块级状态：document 监听器 / dock 槽（同步桥）/ overlay 槽（toast）共享 ----
+		let ctxRef = null // apply 时记下 ctx，供远程调用与降级判断
+		const bridge = {
+			shell: null,          // 输入机 shell（insertText/snapshot），来自当前会话
+			actions: null,        // InputActions（setDraft/addImages...），来自当前会话
+			input: undefined,     // 最新 InputState（draft/phase...），随渲染刷新
+			conversation: undefined, // conversation 服务：登记草稿图片
+			mounted: false,
+			sessionId: '',        // 当前会话 id，宿主据此解析工作区根
+			noticeText: null,     // 当前 toast 文本（模块级广播）
+			noticeSub: null,      // toast 组件订阅的 setter
+		}
+		let noticeTimer = null
+		const NOTICE_MS = 4000
+		const MAX_BYTES = 50 * 1024 * 1024
+		const MAX_DIM = 640 // 图片缩放：宽或高任一边 >640 时等比缩小（GIF 例外，原样保动画）
+		// 上传不限制扩展名：任何类型（文档/代码/配置/视频/音频/压缩包…）都可以拖入。
+		// 历史上这里是「文档/代码/配置」三张白名单，现已取消——图标库覆盖 1393 种扩展名，
+		// 白名单只会挡住用户的正常文件，没有收益。
+		// 多模态 VLM 识别参数（仅当前模型非多模态时调用）：baseURL/apiKey/model/thinkingType/timeout
+		let vlmCfg = { baseURL: 'https://api.xiaomimimo.com/v1', apiKey: '', model: 'mimo-v2.5', thinkingType: 'disabled', timeout: 60 }
+		// 图标主题配置：主题 id、变体 id、用户自定义绑定（扩展名/文件名 → 图标名或内联 SVG）
+		let iconThemeId = 'material'
+		// 变体显示名：各主题的变体集合不同（material 有 light/highContrast，其余只有 default）
+		const VARIANT_LABELS = { default: '默认', light: '浅色', highContrast: '高对比度' }
+		let iconVariantId = 'default'
+		let iconBindings = { ext: {}, name: {} }
+		let acceptString = '*/*' // 文件选择器 <input accept>；不按扩展名过滤
+		function buildAccept() {
+			// 不限类型：文件选择器展示全部文件。
+			return '*/*'
+		}

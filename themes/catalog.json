@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "defaultTheme": "material",
+  "catalog": [
+    {
+      "id": "material",
+      "name": "Material Icon Theme",
+      "note": "VS Code 上最主流的文件图标主题，含 default / light / highContrast 三套变体。",
+      "version": "5.41.0",
+      "license": "MIT",
+      "source": "material-extensions/vscode-material-icon-theme",
+      "variants": [
+        "default",
+        "light",
+        "highContrast"
+      ],
+      "iconCount": 637,
+      "extCount": 1393,
+      "nameCount": 2158
+    },
+    {
+      "id": "vscode",
+      "name": "VS Code Icons",
+      "note": "vscode-icons 全套图标，覆盖 VS Code 全部语言与框架，图标最丰富。",
+      "version": "1.2.104",
+      "license": "MIT",
+      "source": "vscode-icons/vscode-icons (via @iconify-json)",
+      "variants": [
+        "default"
+      ],
+      "iconCount": 1777,
+      "extCount": 420,
+      "nameCount": 666
+    },
+    {
+      "id": "seti",
+      "name": "Seti UI",
+      "note": "Seti 风格的单色线框图标，克制、适合深色界面。",
+      "version": "1.11.0",
+      "license": "MIT",
+      "source": "jesseweed/seti-ui",
+      "variants": [
+        "default"
+      ],
+      "iconCount": 169,
+      "extCount": 97,
+      "nameCount": 0
+    }
+  ]
+}

@@ -1,0 +1,523 @@
+// 由 tools/split-client.mjs 从单体 client.js 拆出；构建期由 tools/build-client.mjs 按序拼回。
+// 拆分只影响可维护性，运行时仍是单一模块（客户端模块系统不支持 import 同包兄弟文件）。
+
+		// ---- 图片处理：扩展名 / GIF 判定 / 加载 / 缩放（宽或高任一边 >MAX_DIM 时处理，GIF 原样保动画，PNG 保透明） ----
+		function fileExt(name) {
+			const s = String(name == null ? '' : name)
+			const dot = s.lastIndexOf('.')
+			return dot > 0 ? s.slice(dot + 1).toLowerCase() : ''
+		}
+		function isGif(file) {
+			const t = String(file && file.type ? file.type : '').toLowerCase()
+			return t === 'image/gif' || fileExt(file && file.name) === 'gif'
+		}
+		function loadImage(url) {
+			return new Promise((resolve, reject) => {
+				const img = new Image()
+				img.onload = () => resolve(img)
+				img.onerror = () => reject(new Error('图片解码失败'))
+				img.src = url
+			})
+		}
+		// 缩放：宽或高任一边 > maxDim 时等比缩小（两边都不超过 maxDim 时原样）；返回 { data, name }（data 为 Blob/File）。
+		// GIF 原样（canvas 取首帧丢动画 + 不支持 gif 输出）；PNG 输出 PNG 保透明；其余 JPEG 0.85。
+		// 缩放失败/无需缩放时回退原文件。
+		async function downscaleImage(file, maxDim) {
+			if (isGif(file)) return { data: file, name: file.name }
+			let url = ''
+			try {
+				url = URL.createObjectURL(file)
+				const img = await loadImage(url)
+				const w = img.naturalWidth || img.width || 0
+				const h = img.naturalHeight || img.height || 0
+				if (!w || !h) return { data: file, name: file.name }
+				const scale = Math.min(1, maxDim / Math.max(w, h))
+				if (scale >= 1) return { data: file, name: file.name } // 已够小，原样
+				const nw = Math.max(1, Math.round(w * scale))
+				const nh = Math.max(1, Math.round(h * scale))
+				const canvas = document.createElement('canvas')
+				canvas.width = nw
+				canvas.height = nh
+				canvas.getContext('2d').drawImage(img, 0, 0, nw, nh)
+				const isPng = String(file.type || '').toLowerCase() === 'image/png' || fileExt(file.name) === 'png'
+				const mime = isPng ? 'image/png' : 'image/jpeg'
+				const blob = await new Promise((resolve) => canvas.toBlob(resolve, mime, 0.85))
+				if (!blob) return { data: file, name: file.name }
+				// 输出 mime 决定扩展名（png→.png，jpeg→.jpg）；文件名主体保留
+				const base = file.name.lastIndexOf('.') > 0 ? file.name.slice(0, file.name.lastIndexOf('.')) : file.name
+				const name = base + (mime === 'image/png' ? '.png' : '.jpg')
+				return { data: blob, name }
+			} catch (err) {
+				return { data: file, name: file.name } // 缩放失败回退原文件
+			} finally {
+				if (url !== '') URL.revokeObjectURL(url)
+			}
+		}
+
+		// 复刻 dsh-file-reference 的 formatFileMention：
+		// 目录补尾斜杠；含不可表示字符返回 undefined；含空白走引号形式（目录引号保持开启）
+		function hasBadChar(p) {
+			for (let i = 0; i < p.length; i++) {
+				const c = p.charCodeAt(i)
+				if (c === 34 || c < 32 || (c >= 127 && c <= 159)) return true
+			}
+			return false
+		}
+		// 等价于 /\s/u 的空白判定（含不可见分隔符）
+		function isSpace(c) {
+			return c === 9 || c === 10 || c === 11 || c === 12 || c === 13 || c === 32 || c === 160 || c === 5760
+				|| (c >= 8192 && c <= 8202) || c === 8232 || c === 8233 || c === 8239 || c === 8287 || c === 12288 || c === 65279
+		}
+		function formatMention(path, isDir) {
+			const p = isDir ? path + '/' : path
+			if (hasBadChar(p)) return undefined
+			for (let i = 0; i < p.length; i++) {
+				if (isSpace(p.charCodeAt(i))) return isDir ? '@"' + p : '@"' + p + '"'
+			}
+			return '@' + p
+		}
+
+		// 把浏览器提供的路径源（webkitGetAsEntry().fullPath / file.path）规范化为绝对路径
+		function isDrivePath(p) {
+			if (p.length < 3) return false
+			const c0 = p.charCodeAt(0); const c1 = p.charCodeAt(1); const c2 = p.charCodeAt(2)
+			const isLetter = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+			return isLetter && c1 === 58 && (c2 === 47 || c2 === 92)
+		}
+		function resolveDropPath(raw) {
+			if (typeof raw !== 'string' || raw === '') return null
+			// Chrome 虚拟文件系统会给盘符路径加前导斜杠：/C:/... 或 /C:\...
+			let p = raw
+			if (p.length > 3 && p.charCodeAt(0) === 47 && p.charCodeAt(2) === 58
+				&& (p.charCodeAt(3) === 47 || p.charCodeAt(3) === 92)) p = p.slice(1)
+			if (isDrivePath(p) || (p.length > 0 && p.charCodeAt(0) === 47)) return p
+			return null
+		}
+		// 取路径最后一段（等价 split(/[\\/]/).filter(Boolean).pop()，charCode 版防转义损坏）
+		function lastSegment(s) {
+			let seg = ''
+			let cur = ''
+			for (let i = 0; i < s.length; i++) {
+				const c = s.charCodeAt(i)
+				if (c === 47 || c === 92) { if (cur !== '') { seg = cur; cur = '' } }
+				else cur += s.charAt(i)
+			}
+			if (cur !== '') seg = cur
+			return seg
+		}
+
+		// 输入机快照读取：兼容两代 dsh。
+		// 旧版（纯文本机，alpha.2 之前）：shell.snapshot 直接是 InputState；
+		// 新版（Lexical composer，alpha.2 起）：shell.state 是 SnapshotStore，经
+		// getSnapshot() 取值（字段不变：draft/draftRev/phase/occurrences）。
+		function readShellSnapshot(shell) {
+			if (shell === null || shell === void 0) return undefined
+			const st = shell.state
+			if (st !== null && st !== void 0 && typeof st.getSnapshot === 'function') {
+				return st.getSnapshot()
+			}
+			return shell.snapshot
+		}
+
+		// 找可写的 composer 输入表面：可见、未禁用、未只读、phase 为 plain；
+		// 多个候选时优先文本与桥内草稿一致的那一个（排除审批弹窗里的同名元素）。
+		// 双代兼容：旧版 textarea（[data-composer-card] textarea）；
+		// 新版 Lexical contenteditable（[data-composer-card] [data-composer-input]）。
+		function findComposerInput() {
+			const list = Array.from(document.querySelectorAll('[data-composer-card] textarea, [data-composer-card] [data-composer-input]'))
+			const live = list.filter((ta) => {
+				if (ta.disabled || ta.readOnly) return false
+				const phase = ta.getAttribute('data-phase')
+				if (phase !== null && phase !== 'plain') return false
+				return ta.getClientRects().length > 0
+			})
+			if (live.length === 0) return null
+			const draft = bridge.input !== void 0 ? bridge.input.draft : undefined
+			const textOf = (el) => (el.tagName === 'TEXTAREA' ? el.value : (el.textContent || ''))
+			if (typeof draft === 'string') {
+				for (let i = 0; i < live.length; i++) {
+					if (textOf(live[i]) === draft) return live[i]
+				}
+			}
+			return live[0]
+		}
+
+		// 在光标（或选区）处插入文本；setDraft 是唯一的草稿写路径
+		function insertTextAtCaret(ta, actions, text) {
+			const draft = ta.value
+			let start = ta.selectionStart
+			let end = ta.selectionEnd
+			if (typeof start !== 'number' || start < 0 || start > draft.length) start = draft.length
+			if (typeof end !== 'number' || end < start) end = start
+			const before = draft.slice(0, start)
+			const after = draft.slice(end)
+			const padStart = before.length > 0 && !isSpace(before.charCodeAt(before.length - 1)) ? ' ' : ''
+			const padEnd = after.length > 0 && !isSpace(after.charCodeAt(0)) ? ' ' : ''
+			const next = before + padStart + text + padEnd + after
+			const caret = start + padStart.length + text.length + padEnd.length
+			actions.setDraft(next)
+			// React 重渲染会覆盖光标，下一帧校验写入成功后回填 selectionRange（同既有输入路径模式）
+			if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+				window.requestAnimationFrame(() => {
+					if (ta.value !== next) return // 写入被输入机拒绝，不动光标
+					try {
+						ta.focus({ preventScroll: true })
+						ta.setSelectionRange(caret, caret)
+					} catch (err) { /* 忽略：光标回填失败不影响草稿内容 */ }
+				})
+			}
+		}
+
+		function hasFiles(dataTransfer) {
+			const types = dataTransfer && dataTransfer.types
+			if (!types) return false
+			for (let i = 0; i < types.length; i++) if (types[i] === 'Files') return true
+			return false
+		}
+
+		// 手动 3 字节 base64（不依赖 btoa，纯 JS；50MB 上限内拼接安全）
+		const B64C = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+		function bytesToBase64(bytes) {
+			let out = ''
+			for (let i = 0; i < bytes.length; i += 3) {
+				const a = bytes[i]
+				const b = i + 1 < bytes.length ? bytes[i + 1] : 0
+				const c = i + 2 < bytes.length ? bytes[i + 2] : 0
+				out += B64C.charAt(a >> 2)
+				out += B64C.charAt(((a & 3) << 4) | (b >> 4))
+				out += i + 1 < bytes.length ? B64C.charAt(((b & 15) << 2) | (c >> 6)) : '='
+				out += i + 2 < bytes.length ? B64C.charAt(c & 63) : '='
+			}
+			return out
+		}
+
+		// File → dataURL（base64 data: 前缀），供 host /describe 的 VLM 识别
+		// 触发应用自身 drop 浮层的关闭：应用在 window 上监听 dragend 执行 reset()。
+		// 从 OS 拖入时浏览器不派发 dragend，且我们拦截 drop 后应用的 drop 监听收不到事件，浮层会残留。
+		function dismissDropOverlay() {
+			try { window.dispatchEvent(new Event('dragend')) } catch (err) { /* 尽力而为 */ }
+		}
+
+		// capture 阶段拦截 dragenter：应用自身 DropOverlay 文案固定为「拖入图片…」，
+		// 拖入任何文件都会误提示；这里阻止应用注册的 dragenter 监听执行。
+		function onDragEnterCap(e) {
+			const dt = e.dataTransfer
+			if (dt === null || dt === undefined || !hasFiles(dt)) return
+			e.preventDefault()
+			e.stopImmediatePropagation()
+		}
+
+		// capture 阶段接管 dragover：浏览器只有在 dragover 里 preventDefault 才允许投放，
+		// 否则光标显示红色禁止符且 drop 事件永不派发（官方 drop-events.js 同样在此处理，
+		// 并按是否接受投放设置 dropEffect）。
+		function onDragOverCap(e) {
+			const dt = e.dataTransfer
+			if (dt === null || dt === undefined || !hasFiles(dt)) return
+			e.preventDefault()
+			e.stopImmediatePropagation()
+			// 有输入桥才接受投放；hero/空白态或无 shell 时显示不可投放
+			const canAccept = bridge.shell !== null && typeof bridge.shell.insertReference === 'function'
+			try { dt.dropEffect = canAccept ? 'copy' : 'none' } catch (err) { /* 只读 DataTransfer 时忽略 */ }
+		}
+
+		// 拖放/粘贴文件共用核心。source：'drop' | 'paste'
+		// 返回是否已接管事件（false = 纯图片拖放/粘贴，原样交给既有图片路径）
+		function handleFilesEvent(e, files, items, source) {
+			const images = []
+			const docs = [] // { path, name, isDir, file }
+			for (let i = 0; i < files.length; i++) {
+				const file = files[i]
+				// File.type 在剪贴板截图场景下可能为空（浏览器未填充 MIME）；
+				// 回退到 DataTransferItem.type 判定，并创建带正确 MIME 的 File 副本，
+				// 确保 createDrafts 的 imageMediaType 校验通过。
+				const effType = file.type || ((items && items[i]) ? items[i].type : '') || ''
+				if (effType.indexOf('image/') === 0) {
+					// file.type 为空时用 items[i].type 补全，生成新 File 对象
+					images.push(file.type ? file : new File([file], file.name || 'image.png', { type: effType }))
+					continue
+				}
+				let entry = null
+				const item = items ? items[i] : null
+				if (item && typeof item.webkitGetAsEntry === 'function') {
+					try { entry = item.webkitGetAsEntry() } catch (err) { entry = null }
+				}
+				let raw = entry ? entry.fullPath : null
+				if (raw === null || raw === undefined) raw = file.path !== void 0 ? file.path : null
+				const isDir = !!(entry && entry.isDirectory)
+				let name = file.name
+				if (name === '' && typeof raw === 'string') { const seg = lastSegment(raw); if (seg !== '') name = seg }
+				docs.push({ path: resolveDropPath(raw), name, isDir, file })
+			}
+
+			// 无输入桥（hero/blank 未就绪）：纯图片交原生图片路径保留行为；含文档则提示不可用
+			if (bridge.shell === null) {
+				if (docs.length === 0) return false
+				e.preventDefault()
+				e.stopImmediatePropagation()
+				dismissDropOverlay()
+				announce('输入框不可用')
+				return true
+			}
+			// 有输入桥：接管全部（图片与文档统一落盘 → @路径 纯文本，方案 B 绕开 dsh image 能力检查）
+			e.preventDefault()
+			e.stopImmediatePropagation()
+			dismissDropOverlay()
+			void runBatch(images, docs)
+			return true
+		}
+
+		// 异步批处理：文档 + 图片统一落盘 → shell.insertReference chip（label=短文件名显示，clipboardText=@完整路径发送）。
+		// 图片不走 dsh 草稿附件链路（方案 B：文本模型被 dsh 拒绝 image 附件），改与文档同链路：落盘 → chip 引用 → 附件条登记。
+		// 目录拒绝；扩展名按配置校验（图片恒允许）。
+		async function runBatch(images, docs) {
+			const shell = bridge.shell
+			if (typeof console !== 'undefined' && console.log) console.log('[dsh-file-attachment] runBatch start', { images: images.length, docs: docs.length, shell: shell === null ? 'null' : 'ok', mounted: bridge.mounted })
+			if (shell === null || typeof shell.insertReference !== 'function') {
+				announce(`输入框不可用 [mounted:${bridge.mounted} shell:${shell === null ? 'null' : 'ok'} addImg:${typeof bridge.addImages}]`)
+				return
+			}
+			const snap0 = readShellSnapshot(shell)
+			const phase = snap0 ? snap0.phase : 'plain'
+			if (phase !== 'plain' && phase !== 'command' && phase !== 'claimed') {
+				announce('输入框正忙')
+				return
+			}
+			// 汇总待上传项：图片恒允许；文档按配置扩展名校验；目录拒绝
+			const items = []
+			for (let i = 0; i < docs.length; i++) {
+				const d = docs[i]
+				items.push({ file: d.file, name: d.name, isImage: false, isDir: d.isDir })
+			}
+			for (let i = 0; i < images.length; i++) items.push({ file: images[i], name: images[i].name, isImage: true, isDir: false })
+			const pending = []
+			let dirRejected = 0
+			// 不再按扩展名过滤：目录仍然拒绝（浏览器无法可靠枚举），其余一律接受，
+			// 由图标库按扩展名决定显示哪个图标（未知类型回退通用图标）。
+			for (let i = 0; i < items.length; i++) {
+				const it = items[i]
+				if (it.isDir) { dirRejected += 1; continue }
+				pending.push(it)
+			}
+			if (pending.length === 0) {
+				if (dirRejected > 0) announce('不支持拖入目录')
+				return
+			}
+			let inserted = 0
+			let failed = 0
+			for (let i = 0; i < pending.length; i++) {
+				const it = pending[i]
+				try {
+					if (it.isImage) {
+						// 图片：落盘前等比缩小（宽或高任一边 >MAX_DIM 才处理；GIF 原样保动画），
+						// 再走 @路径 纯文本 + 附件条登记（方案 B：不触发 dsh 的 image 能力检查）
+						const sized = await downscaleImage(it.file, MAX_DIM)
+						const data = sized.data
+						const name = sized.name
+						if (data === null || typeof data.size !== 'number' || data.size === 0) throw new Error('size')
+						if (data.size > MAX_BYTES) throw new Error('size')
+						const buf = await data.arrayBuffer()
+						const b64 = bytesToBase64(new Uint8Array(buf))
+						if (typeof console !== 'undefined' && console.log) console.log('[dsh-file-attachment] before saveFileToHost', { name, b64len: b64.length })
+						const res = await saveFileToHost(name, b64, bridge.sessionId)
+						if (typeof console !== 'undefined' && console.log) console.log('[dsh-file-attachment] saved', res.path)
+						const m = formatMention(res.path, false)
+						const clipboardText = m !== undefined ? m : '@' + res.path
+						// 文件条缩略图：data URL（图片已读入内存（buf），直接用 b64 组装，不重复读文件/不用 FileReader）
+						const mime = data.type && data.type !== '' ? data.type : 'application/octet-stream'
+						const thumbUrl = 'data:' + mime + ';base64,' + b64
+						// 每次插入前重取 snapshot（draftRev 随插入递增，span 取当前末尾）
+						const snap = readShellSnapshot(shell)
+						// 前导分隔空格：聊天记录对 @引用 的 file-chip 渲染（projectUserText）
+						// 要求 @ 前是行首或空白；纯文本 @路径 也遵循同样边界。
+						// 草稿末尾紧贴文字时先补一格，否则发送后聊天记录显示裸 @路径。
+						if (snap !== void 0 && typeof snap.draft === 'string' && snap.draft !== ''
+							&& !isSpace(snap.draft.charCodeAt(snap.draft.length - 1))) {
+							const leadSpan = { draftRev: snap.draftRev, start: snap.draft.length, end: snap.draft.length }
+							if (typeof shell.insertText === 'function') {
+								try { shell.insertText(' ', leadSpan) } catch (err) { /* 忽略：补空格失败不阻塞插入 */ }
+							} else if (typeof shell.setDraft === 'function') {
+								try { shell.setDraft(snap.draft + ' ') } catch (err) { /* 忽略 */ }
+							}
+						}
+						// 补空格会递增 draftRev，重新取快照后再定插入 span。
+						// 关键：insertText 的 span 是 detect 坐标（编辑器实际节点坐标），
+						// draft.length 是投影坐标，纯文本机下两者一致；仍优先 shell.caretSpan()
+						// 拿 detect 坐标（有光标返回光标处，否则返回文档末尾），与历史行为对齐。
+						const snap2 = readShellSnapshot(shell)
+						let span
+						if (typeof shell.caretSpan === 'function') {
+							try {
+								const cs = shell.caretSpan()
+								span = { draftRev: snap2.draftRev, start: cs.start, end: cs.end }
+							} catch (err) {
+								span = { draftRev: snap2.draftRev, start: snap2.draft.length, end: snap2.draft.length }
+							}
+						} else {
+							span = { draftRev: snap2.draftRev, start: snap2.draft.length, end: snap2.draft.length }
+						}
+						// chip 插入：label=短文件名（显示用），clipboardText=@完整路径（发送用）
+						const okInsert = shell.insertReference({ source: 'reference', ref: clipboardText, label: name, appearance: 'file', clipboardText: clipboardText }, span)
+						if (typeof console !== 'undefined' && console.log) console.log('[dsh-file-attachment] image insertReference result', { ok: okInsert, span, name, clipboardText, draftRev: snap2.draftRev })
+						if (okInsert) {
+							inserted += 1
+							// 登记到附件条（图片：data URL 缩略图 + 点击打开；发送后随 @引用 清空）
+							attachFile({ id: 'fa' + (++faSeq), name, path: res.path, isImage: true, url: thumbUrl, size: data.size, sessionId: bridge.sessionId })
+						} else failed += 1
+						continue
+					}
+					// 文档：原样落盘 → @路径 纯文本 + 附件条登记
+					const data = it.file
+					const name = it.name
+					if (data === null || typeof data.size !== 'number' || data.size === 0) throw new Error('size')
+					if (data.size > MAX_BYTES) throw new Error('size')
+					const buf = await data.arrayBuffer()
+					const b64 = bytesToBase64(new Uint8Array(buf))
+					const res = await saveFileToHost(name, b64, bridge.sessionId)
+					const m = formatMention(res.path, false)
+					const clipboardText = m !== undefined ? m : '@' + res.path
+					// 每次插入前重取 snapshot（draftRev 随插入递增，span 取当前末尾）
+					const snap = readShellSnapshot(shell)
+					// 前导分隔空格：聊天记录对 @引用 的 file-chip 渲染（projectUserText）
+					// 要求 @ 前是行首或空白；纯文本 @路径 也遵循同样边界。
+					// 草稿末尾紧贴文字时先补一格，否则发送后聊天记录显示裸 @路径
+					//（旧版 insertTextAtCaret 的 padStart 同款保底）。
+					if (snap !== void 0 && typeof snap.draft === 'string' && snap.draft !== ''
+						&& !isSpace(snap.draft.charCodeAt(snap.draft.length - 1))) {
+						const leadSpan = { draftRev: snap.draftRev, start: snap.draft.length, end: snap.draft.length }
+						if (typeof shell.insertText === 'function') {
+							try { shell.insertText(' ', leadSpan) } catch (err) { /* 忽略：补空格失败不阻塞插入 */ }
+						} else if (typeof shell.setDraft === 'function') {
+							try { shell.setDraft(snap.draft + ' ') } catch (err) { /* 忽略 */ }
+						}
+					}
+					// 补空格会递增 draftRev，重新取快照后再定插入 span。
+					// 与图片分支同理：insertText 的 span 须为 detect 坐标，优先 shell.caretSpan()。
+					const snap2 = readShellSnapshot(shell)
+					let span
+					if (typeof shell.caretSpan === 'function') {
+						try {
+							const cs = shell.caretSpan()
+							span = { draftRev: snap2.draftRev, start: cs.start, end: cs.end }
+						} catch (err) {
+							span = { draftRev: snap2.draftRev, start: snap2.draft.length, end: snap2.draft.length }
+						}
+					} else {
+						span = { draftRev: snap2.draftRev, start: snap2.draft.length, end: snap2.draft.length }
+					}
+					// chip 插入：label=短文件名（显示用），clipboardText=@完整路径（发送用）
+					const okInsert = shell.insertReference({ source: 'reference', ref: clipboardText, label: name, appearance: 'file', clipboardText: clipboardText }, span)
+					if (okInsert) {
+						inserted += 1
+						// 登记到附件条（图片：data URL 缩略图；文档：类型图标；发送后随 @引用 清空）
+						attachFile({ id: 'fa' + (++faSeq), name, path: res.path, isImage: false, url: null, size: data.size, sessionId: bridge.sessionId })
+					} else failed += 1
+				} catch (err) {
+					failed += 1
+					if (typeof console !== 'undefined' && console.error) console.error('[dsh-file-attachment] item failed', { name: it && it.name, isImage: it && it.isImage, error: err instanceof Error ? (err.message + '\n' + (err.stack || '')) : String(err) })
+				}
+			}
+			if (inserted === 0) {
+				if (dirRejected > 0 && failed === 0) { announce('不支持拖入目录'); return }
+				announce('文件处理失败')
+				return
+			}
+			if (failed > 0) announce(inserted + ' 个已插入 · ' + failed + ' 个已跳过')
+		}
+
+		// document 级 drop（capture）：保证先于图片路径的 document 级 bubble 监听器执行
+		function onDrop(e) {
+			const dt = e.dataTransfer
+			if (!dt || !hasFiles(dt)) return
+			const files = Array.prototype.slice.call(dt.files)
+			if (files.length === 0) return
+			handleFilesEvent(e, files, dt.items, 'drop')
+		}
+
+		// document 级 paste（capture）：仅当粘贴目标就是 composer 输入表面时接管文件；
+		// 纯文本（含目录路径字符串）完全原生，不改写。
+		function onPaste(e) {
+			const t = e.target
+			const ta = findComposerInput()
+			if (ta === null || (t !== ta && !(ta.contains && ta.contains(t)))) return
+			const cd = e.clipboardData
+			if (cd === null || cd === void 0) return
+			const files = Array.prototype.slice.call(cd.files)
+			if (files.length > 0) {
+				handleFilesEvent(e, files, cd.items, 'paste')
+				return
+			}
+			// 纯文本：不干预，走原生行为
+		}
+
+		// shell.overlay 槽：frame-wide 浮动层（官方定位：badge / toast / status pill）。
+		// 通知在此渲染为底部浮动 toast，自动消失、点击穿透、不破坏布局。
+		function FaToast(props) {
+			const state = react.useState(null)
+			const text = state[0]
+			const setText = state[1]
+			react.useEffect(() => {
+				if (bridge.noticeText !== null) setText(bridge.noticeText)
+				bridge.noticeSub = setText
+				if (typeof console !== 'undefined' && console.log) console.log('[dsh-file-attachment] FaToast mounted')
+				return () => { if (bridge.noticeSub === setText) bridge.noticeSub = null }
+			})
+			if (text === null || text === '') return null
+			return react.createElement('div', {
+				style: {
+					position: 'fixed',
+					bottom: '24px',
+					left: '50%',
+					transform: 'translateX(-50%)',
+					zIndex: 2000,
+					maxWidth: 'min(640px, calc(100vw - 48px))',
+					background: 'rgba(20, 24, 35, 0.92)',
+					color: '#f2f4f8',
+					padding: '10px 16px',
+					borderRadius: '10px',
+					fontSize: '13px',
+					lineHeight: '1.5',
+					boxShadow: '0 6px 24px rgba(0, 0, 0, 0.28)',
+					pointerEvents: 'none',
+				},
+			}, text)
+		}
+
+		// input.dock 槽：比 composer.dock 更早且不受 hero（首轮空白无底部栏）限制，
+		// 仅同步桥（actions/input/sessionId/conversation），不渲染可见文本。
+		function FaBridge(props) {
+			const sessionId = props.sessionId !== void 0 ? props.sessionId : ''
+			// inject 只传 sessionId（string 可靠）；shell/addImages 由本组件经 ctxRef 自行计算（dsh slot 对 inject 返回的 object/function 会丢失）
+			let shell = null
+			let addImages = null
+			try {
+				const ctx = ctxRef
+				if (ctx !== null && sessionId !== '') {
+					const conversation = ctx.get('conversation')
+					const actx = ctx.sessions.scope(sessionId)
+					if (conversation !== void 0 && actx !== void 0) {
+						shell = conversation.input.for(actx)
+						if (shell !== null) {
+							// 不再注册 dsh 原生附件（createDrafts + addAttachments 会导致原生附件条重复显示）
+							// 插件已接管图片落盘 + chip 引用 + 自定义附件条（FaAttachments）
+							addImages = (files) => { return null }
+						}
+					}
+				}
+			} catch (err) { shell = null; addImages = null }
+			const input = readShellSnapshot(shell)
+			react.useEffect(() => {
+				bridge.shell = shell
+				bridge.addImages = addImages
+				bridge.input = input
+				bridge.sessionId = sessionId
+				bridge.mounted = true
+				return () => {
+					bridge.shell = null
+					bridge.addImages = null
+					bridge.input = undefined
+					bridge.sessionId = ''
+					bridge.mounted = false
+				}
+			})
+			return null
+		}

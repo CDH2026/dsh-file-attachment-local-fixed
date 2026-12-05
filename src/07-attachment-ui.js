@@ -1,0 +1,44 @@
+// 由 tools/split-client.mjs 从单体 client.js 拆出；构建期由 tools/build-client.mjs 按序拼回。
+// 拆分只影响可维护性，运行时仍是单一模块（客户端模块系统不支持 import 同包兄弟文件）。
+
+		// ---- 官方附件卡片样式：逐条复刻 @deepseek-ai/dsh-client-ui-attachment ----
+		// 来源：本机 D:\dsh\resources\app.asar 内
+		//   dsh/node_modules/@deepseek-ai/dsh-client-ui-attachment/lib/client.js
+		// 的 FileCard 模块（类前缀 GjTS2W_）与 AttachmentRail（类前缀 Mrat-G_）。
+		// 本插件不能 import dsh 包，故把官方 CSS 原文复制进来，类前缀改为 dfa-；
+		// 设计令牌沿用官方同名 CSS 变量，fallback 取 dsh-client-ui-theme 的实际值：
+		//   --dsw-radius-lg 16px / --dsw-radius-xl 20px / --dsw-static-deepseek-500 #4176e6
+		//   --dsw-alias-border-l2 #0000001f / --dsw-alias-label-tertiary #00000073
+		const FA_CSS = '.dfa-root{min-width:0;position:relative;width:100%;box-sizing:border-box}'
+			+ '.dfa-rail{scrollbar-width:none;align-items:stretch;gap:10px;display:flex;overflow:auto hidden;width:100%;box-sizing:border-box}'
+			+ '.dfa-rail::-webkit-scrollbar{display:none}'
+			+ '.dfa-arrow{z-index:2;background:var(--dsw-specific-input-major,#fff);width:24px;height:24px;color:var(--dsw-alias-label-secondary,#4b5563);box-shadow:0 2px 8px rgba(0,0,0,.16);border:.5px solid var(--dsw-alias-border-l2,#0000001f);cursor:pointer;border-radius:999px;justify-content:center;align-items:center;padding:0;display:inline-flex;position:absolute;top:50%;transform:translateY(-50%)}'
+			+ '.dfa-arrow:hover{background:var(--dsw-alias-interactive-bg-hover-solid,#e9ecef)}'
+			+ '.dfa-arrowLeft{left:4px}'
+			+ '.dfa-arrowRight{right:4px}'
+			+ '.dfa-item{flex:none;height:64px;position:relative}'
+			+ '.dfa-thumb{border:.5px solid var(--dsw-alias-border-l2-darkmode-thin,#0000001a);border-radius:var(--dsw-radius-xl,20px);background:var(--dsw-alias-interactive-bg-hover,#2631480f);cursor:zoom-in;width:64px;height:64px;padding:0;overflow:hidden;box-sizing:border-box;display:block}'
+			+ '.dfa-thumb img{object-fit:cover;width:100%;height:100%;display:block}'
+			+ '.dfa-card{border:.5px solid var(--dsw-alias-border-l2,#0000001f);border-radius:var(--dsw-radius-lg,16px);background:var(--dsw-specific-input-major,transparent);box-sizing:border-box;text-align:left;align-items:center;gap:10px;width:240px;height:64px;padding:0 12px;display:inline-flex;position:relative}'
+			+ '.dfa-icon{flex:none;justify-content:center;align-items:center;width:28px;height:28px;display:inline-flex}'
+			+ '.dfa-body{flex-direction:column;flex:1;min-width:0;padding:8px 0;display:flex}'
+			+ '.dfa-name{white-space:nowrap;text-overflow:ellipsis;color:var(--dsw-alias-label-primary,#0f1115);font-size:14px;font-weight:500;line-height:22px;overflow:hidden}'
+			+ '.dfa-meta{white-space:nowrap;text-overflow:ellipsis;color:var(--dsw-alias-label-tertiary,#00000073);font-size:12px;line-height:15px;overflow:hidden}'
+			+ '.dfa-remove{z-index:1;background:var(--dsw-alias-button-contrast-fill,#000000b8);width:18px;height:18px;color:var(--dsw-alias-label-primary-inverted,#fff);cursor:pointer;opacity:0;border:none;border-radius:50%;justify-content:center;align-items:center;padding:0;transition:opacity .2s ease-in-out;display:inline-flex;position:absolute;box-sizing:border-box}'
+			+ '.dfa-item .dfa-remove{top:4px;right:4px}'
+			+ '.dfa-card .dfa-remove{top:6px;right:6px}'
+			+ '.dfa-item:hover .dfa-remove,.dfa-card:hover .dfa-remove,.dfa-remove:focus-visible{opacity:1}'
+			+ '@media (pointer:coarse){.dfa-remove{opacity:1}}'
+			+ '@media (prefers-reduced-motion:reduce){.dfa-remove{transition:none}}'
+			+ '.dfa-card:hover .dfa-name,.dfa-card:focus-within .dfa-name{padding-right:18px}'
+		// 幂等注入：同一 profile 内多次加载只留一个 style 节点（官方同款 data-plugin-css 去重）。
+		function ensureFaCss() {
+			if (typeof document === 'undefined' || document.head === null) return
+			const tag = 'dsh-file-attachment-local-fixed'
+			if (document.querySelector('style[data-plugin-css="' + tag + '"]') !== null) return
+			const el = document.createElement('style')
+			el.dataset.plugin = 'dsh-file-attachment-local-fixed'
+			el.dataset.pluginCss = tag
+			el.textContent = FA_CSS
+			document.head.appendChild(el)
+		}
