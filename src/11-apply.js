@@ -119,6 +119,19 @@
 					}
 				}
 			}, 'dsh-file-attachment: native attach hijack')
+			// 上传中把发送按钮变成转圈 + 淡蓝底，防止误发半成品（内容还没落盘）。
+			ctx.effect(() => {
+				const h = installSendButtonSync()
+				return () => {
+					if (h !== null && h !== void 0) {
+						try { h.observer.disconnect() } catch (err) { /* 忽略 */ }
+						try { clearInterval(h.timer) } catch (err) { /* 忽略 */ }
+					}
+					attachedListeners.delete(syncSendButton)
+					// 卸载时还原可能还处于上传态的按钮，别把转圈留在界面上
+					syncSendButton()
+				}
+			}, 'dsh-file-attachment: send button upload state')
 			// document 级 capture 监听：dragenter/dragover/drop/paste 都先于既有 bubble 监听器；随 Fiber 停止
 			// dragover 必须注册：只有在其回调里 preventDefault，浏览器才允许投放并派发 drop。
 			ctx.effect(() => {

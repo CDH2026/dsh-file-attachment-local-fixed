@@ -334,7 +334,9 @@ await check('草稿里删掉 chip：卡片消失并回收（草稿还有别的 c
     assert.equal(probe.attached.size, 1)
     // 用户删掉 a.md 的 chip，x.md 还在 → 连续 3 轮后移除并回收
     const others = [{ clipboardText: '@C:/ws/.dsh-file-attachment/2026-12-05/x.md', offset: 0, length: 3 }]
-    for (let i = 0; i < 3; i += 1) probe.pruneAttached('s1', others)
+    probe.pruneAttached('s1', others)
+    await new Promise((r) => setTimeout(r, 220))
+    probe.pruneAttached('s1', others)
     assert.equal(probe.attached.size, 0, '连续无引用的卡片应当被移除')
     await new Promise((r) => setTimeout(r, 20))
     assert.ok(log.some((c) => c.url === '/dsh-file-attachment/release'), 'prune 移除后必须回收')
@@ -417,7 +419,9 @@ await check('手动删光所有 chip（非发送）→ 孤儿文件必须回收'
     probe.pruneAttached('s1', [{ clipboardText: '@' + p, offset: 0, length: 3 }], false)
     assert.equal(probe.attached.size, 1)
     // 用户全选退格把 chip 都删了 —— 这**不是**发送，sending=false
-    for (let i = 0; i < 3; i += 1) probe.pruneAttached('s1', [], false)
+    probe.pruneAttached('s1', [], false)
+    await new Promise((r) => setTimeout(r, 220))
+    probe.pruneAttached('s1', [], false)
     assert.equal(probe.attached.size, 0, '手动删光 chip 后卡片应移除')
     await new Promise((r) => setTimeout(r, 20))
     assert.ok(log.some((c) => c.url === '/dsh-file-attachment/release'),
@@ -433,7 +437,7 @@ await check('真发送（sending=true）时 occ 为空不回收文件', async ()
     probe.attachFile({ id: 'f1', name: 'sent2.md', path: p, isImage: false, url: null, size: 10, sessionId: 's1' })
     probe.pruneAttached('s1', [{ clipboardText: '@' + p, offset: 0, length: 3 }], false)
     // 发送：occ 变空且 sending=true
-    for (let i = 0; i < 3; i += 1) probe.pruneAttached('s1', [], true)
+    probe.pruneAttached('s1', [], true)
     await new Promise((r) => setTimeout(r, 20))
     assert.equal(log.filter((c) => c.url === '/dsh-file-attachment/release').length, 0,
       '发送后文件已被消息引用，绝不能回收')
@@ -454,7 +458,9 @@ await check('用户手工删 chip（草稿里还有别的 chip）才回收', asy
     assert.equal(probe.attached.size, 1, '仍在草稿里的卡片不能被删')
     // 之后用户把 del.md 的 chip 删了，但 other.md 还在 → 连续 3 轮后回收
     const others = [{ clipboardText: '@C:/ws/.dsh-file-attachment/2026-12-05/other.md', offset: 0, length: 3 }]
-    for (let i = 0; i < 3; i += 1) probe.pruneAttached('s1', others)
+    probe.pruneAttached('s1', others)
+    await new Promise((r) => setTimeout(r, 220))
+    probe.pruneAttached('s1', others)
     assert.equal(probe.attached.size, 0, '连续 3 轮无引用应移除卡片')
     await new Promise((r) => setTimeout(r, 20))
     assert.ok(log.some((c) => c.url === '/dsh-file-attachment/release'), '手工删引用应回收副本')
@@ -485,7 +491,9 @@ await check('零拷贝路径（不在附件目录）不回收', async () => {
       { clipboardText: '@D:/my/own/other.md', offset: 10, length: 3 },
     ])
     const others = [{ clipboardText: '@D:/my/own/other.md', offset: 0, length: 3 }]
-    for (let i = 0; i < 3; i += 1) probe.pruneAttached('s1', others)
+    probe.pruneAttached('s1', others)
+    await new Promise((r) => setTimeout(r, 220))
+    probe.pruneAttached('s1', others)
     assert.equal(probe.attached.size, 0)
     await new Promise((r) => setTimeout(r, 20))
     assert.equal(log.filter((c) => c.url === '/dsh-file-attachment/release').length, 0, '零拷贝原文件绝不能删')

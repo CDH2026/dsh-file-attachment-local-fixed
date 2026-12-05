@@ -66,6 +66,13 @@
 		 */
 		const retryHandlers = new Map()
 
+		// 当前有几条附件还在上传中。发送按钮据此变成转圈，防止用户误发半成品。
+		function countUploading() {
+			let n = 0
+			for (const e of attached.values()) if (e.status === 'uploading') n += 1
+			return n
+		}
+
 		/**
 		 * 重试一条上传失败的附件。
 		 *
@@ -188,12 +195,15 @@
 				if (typeof e.path !== 'string' || e.path === '') continue
 				const plain = '@' + e.path
 				const quoted = '@"' + e.path + '"'
-				if (live.has(plain) || live.has(quoted) || live.has(e.path)) { e.seen = true; e.misses = 0; continue }
-				// 还没在草稿里见过它 → 可能 chip 尚未落进投影，再等几轮，别急着判死。
+				if (live.has(plain) || live.has(quoted) || live.has(e.path)) { e.seen = true; e.misses = 0; e.missSince = 0; continue }
+				// 还没在草稿里见过它 → 可能 chip 尚未落进投影，再给一次机会，别急着判死。
 				if (e.seen !== true) continue
-				e.misses = (e.misses || 0) + 1
-				// 连续 3 轮（约 1.2s）都没见到才认定用户删了引用，容忍编辑器投影的抖动。
-				if (e.misses < 3) continue
+				const now = Date.now()
+				// 用**时间窗**而不是"轮了几次"：订阅驱动下 tick 频率不固定，
+				// 数轮次会让消失延迟随事件密度变化，用户能感觉到卡顿。
+				// 时间窗保证无论多少帧，卡片都在 CHIP_GONE_MS 后消失。
+				if (e.missSince === 0 || e.missSince === void 0) e.missSince = now
+				if (now - e.missSince < CHIP_GONE_MS) continue
 				attached.delete(id)
 				doomed.push(e)
 				changed = true

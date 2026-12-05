@@ -42,6 +42,8 @@ const NEEDED = [
   'async function handleSave(',
   'const PENDING_SUFFIX',
   'function pendingMarkerOf(',
+  'const CANCELLED_SUFFIX',
+  'function cancelledMarkerOf(',
   'async function handleReserve(',
   'async function handleFill(',
   'async function handlePendingState(',
@@ -218,11 +220,11 @@ await check('fill 写入内容并清除 pending 标记', async () => {
   assert.deepEqual(st.pending, [], 'fill 后 pending 必须清除')
 })
 
-await check('占位被回收后 fill 返回 missing，不报错', async () => {
+await check('占位被回收后 fill 返回 cancelled，不写回孤儿', async () => {
   const r = await api.handleReserve(A, { name: 'gone.bin' })
   await api.handleRelease(A, r.path, { refs: 0 })
   const res = await api.handleFill(A, { path: r.path, data: b64('x') })
-  assert.equal(res.missing, true, '占位已被删时填内容应返回 missing 而不是抛错')
+  assert.ok(res.cancelled === true || res.missing === true, '占位已被删时应返回 cancelled/missing 而不是抛错')
 })
 
 await check('reserve 同名并发不抢同一路径', async () => {

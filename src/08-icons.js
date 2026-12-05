@@ -142,19 +142,45 @@
 			})
 		}
 		// 上传中：小转圈。纯 CSS 动画，不引入额外依赖。
-		function FaSpinner() {
-			return react.createElement('span', {
-				className: 'dfa-spinner',
-				'aria-label': '上传中',
-				style: {
-					width: '14px', height: '14px', flex: 'none',
-					border: '2px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.12))',
-					borderTopColor: 'var(--dsw-alias-state-business-primary, #4d6bfe)',
-					borderRadius: '50%',
-					animation: 'dfa-spin 0.8s linear infinite',
-					display: 'inline-block',
-				},
-			})
+		// 上传中：**弧线**转圈（SVG stroke-dasharray），不是 border 四分之一圆。
+		//
+		// 为什么用 SVG：border 方案本质是"一个方框只有上边有色"，转起来边角是
+		// 直的、首尾有硬切口，看着廉价。真圆环用 circle + dasharray 能画出平滑的
+		// 弧段，配上 round 线帽首尾都是圆头，视觉上干净得多。
+		//
+		// @param {number} size 直径（px）
+		function FaSpinner(props) {
+			// 作为 React 组件使用时首参是 props；直接调用时也允许传数字。
+			const raw = typeof props === 'number' ? props : (props && typeof props.size === 'number' ? props.size : 14)
+			const s = raw > 0 ? raw : 14
+			const sw = Math.max(1.6, Math.round(s * 0.14 * 10) / 10)
+			// 半径按线宽内缩，否则描边会被 viewBox 裁掉一半
+			const r = (12 - sw) / 2
+			const c = 2 * Math.PI * r
+			return react.createElement('svg', {
+				width: s, height: s, viewBox: '0 0 12 12', 'aria-label': '上传中', role: 'img',
+				style: { display: 'inline-block', flex: 'none', animation: 'dfa-spin 0.75s linear infinite' },
+			},
+			// 底环：低透明度，给出完整的圆形轮廓，让缺口看起来是"进度"而非"残缺"
+			react.createElement('circle', {
+				cx: 6, cy: 6, r,
+				fill: 'none',
+				stroke: 'currentColor',
+				strokeWidth: sw,
+				opacity: 0.18,
+			}),
+			// 弧段：取圆周的 30%，round 线帽让两端是圆头
+			react.createElement('circle', {
+				cx: 6, cy: 6, r,
+				fill: 'none',
+				stroke: 'currentColor',
+				strokeWidth: sw,
+				strokeLinecap: 'round',
+				strokeDasharray: (c * 0.3).toFixed(2) + ' ' + (c * 0.7).toFixed(2),
+				// 把弧段起点挪到 12 点方向，视觉上更自然
+			transform: 'rotate(-90 6 6)',
+			}),
+			)
 		}
 		// 重试按钮：上传失败时替代 ×，点它重新执行一次 fill。
 		function FaRetryButton(props) {
@@ -215,6 +241,128 @@
 		// 溢出翻页：垂直滚轮转为横向滚动（非 passive 监听才可 preventDefault），
 		// 两端按滚动几何渲染圆形箭头按钮，行为对齐官方 AttachmentRail。
 		// 双向同步：草稿里的 @引用 chip 被删后，对应卡片自动消失（见下方 prune 轮询）。
+		// ---- 上传中的发送按钮反馈（用户第 4 条）----
+		//
+		// 目标：上传进行中时，右下角的发送键变成"弧线转圈 + 淡蓝底"，
+		// 既给出进度，又让用户一眼看出此刻不该发（半成品发出去模型读到的是空文件）。
+		//
+		// 为什么用 DOM 接管而不是 slot：发送按钮由 dsh 自己渲染，没有可替换的槽；
+		// 我们只能就地改它的样式与内容，并在 UI 重渲染后重新施加。
+		// 用 MutationObserver + 定时兜底维持效果，与原生📎的劫持同款套路。
+		const sendBtnPatched = new WeakMap() // button -> 原始 HTML/样式快照
+
+		/**
+		 * 判断一个按钮是不是发送/停止键。
+		 * 靠 aria-label 文案匹配（多语言都覆盖），不依赖 dsh 内部的 CSS 类名。
+		 *
+		 * @param {object} btn 按钮元素
+		 * @returns {boolean}
+		 */
+		function isSendLikeButton(btn) {
+			const label = String(btn.getAttribute('aria-label') || '')
+			if (label === '') return false
+			return /发送|停止|send|stop/i.test(label)
+		}
+
+		/** 生成一段弧线转圈 SVG（白色描边，与按钮前景一致）。 */
+		function sendSpinnerSvg() {
+			const NS = 'http://www.w3.org/2000/svg'
+			const svg = document.createElementNS(NS, 'svg')
+			svg.setAttribute('width', '18')
+			svg.setAttribute('height', '18')
+			svg.setAttribute('viewBox', '0 0 12 12')
+			svg.setAttribute('aria-hidden', 'true')
+			svg.style.display = 'block'
+			svg.style.animation = 'dfa-spin 0.75s linear infinite'
+			// 底环
+			const track = document.createElementNS(NS, 'circle')
+			track.setAttribute('cx', '6')
+			track.setAttribute('cy', '6')
+			track.setAttribute('r', '5')
+			track.setAttribute('fill', 'none')
+			track.setAttribute('stroke', 'rgba(255,255,255,0.28)')
+			track.setAttribute('stroke-width', '1.8')
+			svg.appendChild(track)
+			// 弧段：圆周长 2πr = 31.42，取 30% ≈ 9.42，圆头收尾
+			const arc = document.createElementNS(NS, 'circle')
+			arc.setAttribute('cx', '6')
+			arc.setAttribute('cy', '6')
+			arc.setAttribute('r', '5')
+			arc.setAttribute('fill', 'none')
+			arc.setAttribute('stroke', '#fff')
+			arc.setAttribute('stroke-width', '1.8')
+			arc.setAttribute('stroke-linecap', 'round')
+			arc.setAttribute('stroke-dasharray', '9.42 21.99')
+			arc.setAttribute('transform', 'rotate(-90 6 6)')
+			svg.appendChild(arc)
+			return svg
+		}
+
+		/**
+		 * 按当前上传状态刷新发送按钮外观。
+		 * 有附件在上传 → 转圈 + 淡蓝半透明 + 禁用点击；全部就绪 → 还原。
+		 */
+		function syncSendButton() {
+			if (typeof document === 'undefined') return
+			const busy = countUploading() > 0
+			let cards = []
+			try { cards = Array.from(document.querySelectorAll('[data-composer-card]')) } catch (err) { cards = [] }
+			for (const card of cards) {
+				let btns = []
+				try { btns = Array.from(card.querySelectorAll('button[aria-label]')) } catch (err) { btns = [] }
+				for (const btn of btns) {
+					if (!isSendLikeButton(btn)) continue
+					const prev = sendBtnPatched.get(btn)
+					if (busy) {
+						if (prev !== void 0) continue // 已处于上传态
+						// 记录原始状态，退出上传后要还原
+						sendBtnPatched.set(btn, {
+							html: btn.innerHTML,
+							background: btn.style.background,
+							opacity: btn.style.opacity,
+							pointerEvents: btn.style.pointerEvents,
+						})
+						// 淡蓝底 + 半透明：与蓝色 chip 同一色系，用户一眼看出"在忙"
+						btn.style.background = 'color-mix(in srgb, var(--dsw-alias-state-business-primary, #4d6bfe) 55%, transparent)'
+						btn.style.opacity = '1'
+						// 关键：禁掉点击，防止误发送半成品
+						btn.style.pointerEvents = 'none'
+						btn.setAttribute('data-dfa-uploading', '1')
+						btn.setAttribute('aria-label', '正在上传，请稍候')
+						btn.innerHTML = ''
+						btn.appendChild(sendSpinnerSvg())
+					} else if (prev !== void 0) {
+						// 上传结束：还原
+						try { btn.innerHTML = prev.html } catch (err) { /* 忽略 */ }
+						btn.style.background = prev.background
+						btn.style.opacity = prev.opacity
+						btn.style.pointerEvents = prev.pointerEvents
+						btn.removeAttribute('data-dfa-uploading')
+						sendBtnPatched.delete(btn)
+					}
+				}
+			}
+		}
+
+		/**
+		 * 安装发送按钮状态同步。
+		 * 附件条每帧都可能变，因此两条触发路径：
+		 *   1) attachedListeners —— 上传状态变化时立刻刷新
+		 *   2) MutationObserver + 定时 —— dsh 自己重渲染按钮后重新施加
+		 *
+		 * @returns {{ observer: object, timer: number }|null}
+		 */
+		function installSendButtonSync() {
+			if (typeof document === 'undefined' || document.body === null) return null
+			const observer = new MutationObserver(() => syncSendButton())
+			try { observer.observe(document.body, { childList: true, subtree: true }) } catch (err) { /* 忽略 */ }
+			const timer = setInterval(syncSendButton, 500)
+			// 上传状态一变就同步，不等观察器
+			attachedListeners.add(syncSendButton)
+			syncSendButton()
+			return { observer, timer }
+		}
+
 		function FaAttachments() {
 			const [, force] = react.useState(0)
 			react.useEffect(() => {
@@ -437,7 +585,7 @@
 											react.createElement('span', { className: 'dfa-meta', style: failedState ? { color: 'var(--dsw-alias-state-error-primary, #e5484d)' } : null }, failedState ? '上传失败 · 点击重试' : meta),
 						),
 						// 上传中显示一个转圈圈；失败显示重试按钮（整卡也可点重试）。
-						uploading ? react.createElement(FaSpinner, null) : null,
+						uploading ? react.createElement(FaSpinner, { size: 14 }) : null,
 						failedState ? react.createElement(FaRetryButton, { onClick: () => retryEntry(e) }) : FaRemoveButton(onRemove),
 					)
 				}),

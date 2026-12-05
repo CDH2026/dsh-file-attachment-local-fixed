@@ -403,12 +403,28 @@
 			for (const d of expanded.fromDirs) relPathOf.set(d.file, d.relPath)
 			for (let i = 0; i < flatFiles.length; i++) {
 				const file = flatFiles[i]
-				// File.type 在剪贴板截图场景下可能为空（浏览器未填充 MIME）；
-				// 回退到 DataTransferItem.type 判定，并创建带正确 MIME 的 File 副本，
-				// 确保 createDrafts 的 imageMediaType 校验通过。
-				const effType = file.type || ''
+				// File.type 在**剪贴板截图**场景下通常为空（浏览器不填 MIME）。
+				// 必须回退到 DataTransferItem.type，否则截图会被当成普通文档：
+				// 既不走图片缩放，也不会建图片卡片——表现就是"粘贴的图没了"。
+				// 这是 0.14.0 重写 handleFilesEvent 时丢失的一段逻辑。
+				const origItem = expanded.files.find((x) => x.file === file)
+				const itemType = origItem !== null && origItem !== undefined && origItem.item ? origItem.item.type : ''
+				const effType = file.type || itemType || ''
 				if (effType.indexOf('image/') === 0) {
-					images.push(file)
+					// file.type 为空时用 item.type 补全，生成带正确 MIME 的 File 副本，
+					// 保证后续 downscaleImage / 缩略图 data URL 的 mime 正确。
+					images.push(file.type ? file : new File([file], file.name || 'image.png', { type: effType }))
+					continue
+				}
+				// 兜底：有些来源既没有 file.type 也没有 item.type，
+				// 但文件名带图片扩展名（截图工具常直接给 .png）。按图片处理。
+				const extName = String(file.name || '').toLowerCase()
+				if (file.type === '' && /\.(png|jpe?g|gif|webp|bmp)$/.test(extName)) {
+					const guess = extName.endsWith('.png') ? 'image/png'
+						: extName.endsWith('.gif') ? 'image/gif'
+						: extName.endsWith('.webp') ? 'image/webp'
+						: extName.endsWith('.bmp') ? 'image/bmp' : 'image/jpeg'
+					images.push(new File([file], file.name, { type: guess }))
 					continue
 				}
 				// 桌面端优先取真实绝对路径：既用于显示，也用于零拷贝引用。
@@ -471,48 +487,69 @@
 			let failed = 0
 			let duplicate = 0
 			
-			// 占位式上传（拷贝模式）：每个文件先在宿主建一个空文件占位，
-			// 立刻拿到可 @引用 的路径 → 马上插 chip + 建卡片 → 后台再填内容。
+			// ---- 三阶段并行上传 ----
 			//
-			// 这样做的意义（用户报的两个问题都源于此）：
-			//   1) 上传耗时与草稿绑定解耦 —— 上传期间用户全选删除/改草稿/发送，
-			//      都不会让"已经开始的上传"变成无主孤儿（以前 chip 是在上传完成后才插的）。
-			//   2) 失败可以就地重试 —— 卡片已经存在且持有原始 File，
-			//      点卡片上的重试按钮再跑一次 fill 即可，不必让用户重新拖一遍。
+			// 阶段 A（并行）：批量 reserve 占位。占位是纯文件系统操作，彼此独立，
+			//   串行做 N 次会让"第一个卡片出现"的时间随文件数线性增长。
+			// 阶段 B（串行）：逐个插 chip。**必须串行**——每次插入都会改编辑器状态，
+			//   并发插会互相踩 draftRev，导致 chip 丢失。但这一步是纯内存操作，很快。
+			// 阶段 C（并行）：后台 fill 写内容。互相独立，并发数受限于浏览器连接池，
+			//   这里用并发上限 FILL_CONCURRENCY 控制，避免一次性打爆宿主。
+			const FILL_CONCURRENCY = 4
+			
+			// 阶段 A：先算好每项要不要占位、叫什么名，然后并行 reserve。
+			const plans = []
 			for (let i = 0; i < pending.length; i++) {
 				const it = pending[i]
-				try {
-					const isImg = it.isImage === true
-					// 显示名：平铺自目录的文件 name 形如 "src/index.md"，
-					// 卡片 label 保留相对路径（用户能分辨来源），落盘用 basename。
-					const name = it.name
-					const baseName = isImg ? name : relBaseName(name)
-					// 去重（仅文档）：零拷贝引用的原路径若已在卡片里，直接跳过。
-					if (!isImg && typeof it.localPath === 'string' && it.localPath !== ''
-						&& findAttachedByPath(it.localPath, bridge.sessionId) !== null) { duplicate += 1; continue }
-					
-					// 零拷贝：桌面端 + 配置为 zero-copy + 有真实路径 → 直接用原路径，不走占位。
-					const useZeroCopy = attachMode === 'zero-copy' && typeof it.localPath === 'string' && it.localPath !== ''
-					let savedPath = null
-					let entryId = null
-					if (useZeroCopy) {
-						savedPath = it.localPath
-					} else {
-						// 1) 预留占位：毫秒级返回，拿到最终路径。
-						const reserved = await reserveFileOnHost(baseName, bridge.sessionId)
+				const isImg = it.isImage === true
+				const name = it.name
+				const baseName = isImg ? name : relBaseName(name)
+				const useZeroCopy = attachMode === 'zero-copy' && typeof it.localPath === 'string' && it.localPath !== ''
+				// 去重（仅文档、仅零拷贝可直接判定）：原路径已在卡片里 → 跳过。
+				if (!isImg && useZeroCopy && findAttachedByPath(it.localPath, bridge.sessionId) !== null) {
+					duplicate += 1
+					continue
+				}
+				plans.push({ it, isImg, name, baseName, useZeroCopy, savedPath: useZeroCopy ? it.localPath : null, error: null })
+			}
+			// 并行 reserve：只对需要占位的项发请求。
+			const reserveJobs = []
+			for (const plan of plans) {
+				if (plan.useZeroCopy) continue
+				reserveJobs.push((async () => {
+					try {
+						const reserved = await reserveFileOnHost(plan.baseName, bridge.sessionId)
 						if (typeof reserved.path !== 'string' || reserved.path === '') throw new Error('占位返回缺少 path')
-						savedPath = reserved.path
-						// 占位也可能是重复的（同名同内容并发上传）→ 命中已有卡片则放弃这条。
-						if (findAttachedByPath(savedPath, bridge.sessionId) !== null) { duplicate += 1; continue }
+						plan.savedPath = reserved.path
+					} catch (err) {
+						plan.error = err
 					}
-					
-					// 2) 立刻插 chip + 建卡片：此刻内容可能还没到，卡片先以"上传中"出现。
+				})())
+			}
+			await Promise.all(reserveJobs)
+			
+			// 阶段 B：串行插 chip + 建卡片，并收集待 fill 的任务。
+			const fillTasks = []
+			for (const plan of plans) {
+				const it = plan.it
+				const isImg = plan.isImg
+				const name = plan.name
+				if (plan.error !== null) { failed += 1; continue }
+				if (typeof plan.savedPath !== 'string' || plan.savedPath === '') { failed += 1; continue }
+				const savedPath = plan.savedPath
+				// 占位可能撞上已有卡片（同名同内容并发）→ 放弃这条。
+				if (findAttachedByPath(savedPath, bridge.sessionId) !== null) {
+					duplicate += 1
+					if (!plan.useZeroCopy) { try { requestRelease(savedPath, 'reserve-dup') } catch (err) { /* 忽略 */ } }
+					continue
+				}
+				try {
 					const m = formatMention(savedPath, false)
 					const clipboardText = m !== undefined ? m : '@' + savedPath
 					const snap = readShellSnapshot(shell)
 					// 前导分隔空格：聊天记录 @引用 渲染要求 @ 前是行首或空白。
 					if (snap !== void 0 && typeof snap.draft === 'string' && snap.draft !== ''
-						&& !isSpace(snap.draft.charCodeAt(snap.draft.length - 1))) {
+							&& !isSpace(snap.draft.charCodeAt(snap.draft.length - 1))) {
 						const leadSpan = { draftRev: snap.draftRev, start: snap.draft.length, end: snap.draft.length }
 						if (typeof shell.insertText === 'function') {
 							try { shell.insertText(' ', leadSpan) } catch (err) { /* 忽略：补空格失败不阻塞插入 */ }
@@ -534,74 +571,83 @@
 					}
 					const okInsert = shell.insertReference({ source: 'reference', ref: clipboardText, label: name, appearance: 'file', clipboardText: clipboardText }, span)
 					if (!okInsert) {
-						// chip 没插进去 → 这条上传没有主人，撤回占位避免留下孤儿。
-						if (!useZeroCopy) { try { requestRelease(savedPath, 'chip-insert-failed') } catch (err) { /* 忽略 */ } }
+						if (!plan.useZeroCopy) { try { requestRelease(savedPath, 'chip-insert-failed') } catch (err) { /* 忽略 */ } }
 						failed += 1
 						continue
 					}
 					inserted += 1
-					entryId = 'fa' + (++faSeq)
-					const uploading = !useZeroCopy
+					const entryId = 'fa' + (++faSeq)
+					const uploading = !plan.useZeroCopy
 					attachFile({
 						id: entryId,
-						name: isImg ? name : name,
+						name,
 						path: savedPath,
 						isImage: isImg,
 						url: null,
-						size: isImg ? 0 : (it.file && typeof it.file.size === 'number' ? it.file.size : 0),
+						size: typeof it.file.size === 'number' ? it.file.size : 0,
 						sessionId: bridge.sessionId,
 						status: uploading ? 'uploading' : 'ready',
 					})
-					
-					// 3) 后台填内容（不 await）：失败只改卡片状态，草稿里的 chip 不受影响。
-					if (useZeroCopy) continue
-					const fillOnce = async () => {
-						setEntryStatus(entryId, 'uploading')
-						try {
-							let bytes = null
-							let thumbB64 = null
-							let mime = it.file && it.file.type ? it.file.type : 'application/octet-stream'
-							if (isImg) {
-								// 图片先等比缩小（GIF 原样），再取字节。
-								const sized = await downscaleImage(it.file, MAX_DIM)
-								const data = sized.data
-								const nm = sized.name
-								if (data === null || typeof data.size !== 'number' || data.size === 0) throw new Error('文件为空')
-								if (data.size > MAX_BYTES) throw new Error('文件超过上限')
-								const buf = await data.arrayBuffer()
-								bytes = new Uint8Array(buf)
-								thumbB64 = bytesToBase64(bytes)
-								mime = data.type && data.type !== '' ? data.type : mime
-								if (nm && nm !== name) { /* 缩小后扩展名可能变，这里沿用原路径不改名 */ }
-							} else {
-								if (it.file === null || typeof it.file.size !== 'number' || it.file.size === 0) throw new Error('文件为空')
-								if (it.file.size > MAX_BYTES) throw new Error('文件超过上限')
-								const buf = await it.file.arrayBuffer()
-								bytes = new Uint8Array(buf)
-							}
-							const res = await fillFileOnHost(savedPath, bytesToBase64(bytes), bridge.sessionId)
-							if (res && res.missing === true) {
-								// 占位已被回收（用户叉掉卡片）→ 这条上传作废，不必重试。
-								detachFile(entryId)
-								return
-							}
-							setEntryStatus(entryId, 'ready', {
-								size: typeof res.size === 'number' && res.size > 0 ? res.size : (bytes ? bytes.length : 0),
-								url: isImg && thumbB64 !== null ? ('data:' + mime + ';base64,' + thumbB64) : null,
-							})
-							retryHandlers.delete(entryId)
-						} catch (err) {
-							setEntryStatus(entryId, 'failed', { error: err && err.message ? err.message : String(err) })
-							retryHandlers.set(entryId, fillOnce)
-							if (typeof console !== 'undefined' && console.warn) console.warn('[dsh-file-attachment] fill failed', name, err)
-						}
-					}
-					void fillOnce()
+					if (uploading) fillTasks.push({ entryId, plan, savedPath, isImg, name })
 				} catch (err) {
 					failed += 1
-					if (typeof console !== 'undefined' && console.error) console.error('[dsh-file-attachment] item failed', { name: it && it.name, error: err instanceof Error ? (err.message + '\n' + (err.stack || '')) : String(err) })
+					if (!plan.useZeroCopy) { try { requestRelease(savedPath, 'chip-insert-error') } catch (e2) { /* 忽略 */ } }
+					if (typeof console !== 'undefined' && console.error) console.error('[dsh-file-attachment] insert failed', name, err)
 				}
 			}
+			
+			// 阶段 C：并行 fill。并发上限 FILL_CONCURRENCY，避免同时打开过多请求。
+			async function runFillTask(task) {
+				const { entryId, plan, savedPath, isImg, name } = task
+					const it = plan.it
+				const fillOnce = async () => {
+					setEntryStatus(entryId, 'uploading')
+					try {
+						let bytes = null
+						let thumbB64 = null
+						let mime = it.file && it.file.type ? it.file.type : 'application/octet-stream'
+						if (isImg) {
+							const sized = await downscaleImage(it.file, MAX_DIM)
+							const data = sized.data
+							if (data === null || typeof data.size !== 'number' || data.size === 0) throw new Error('文件为空')
+							if (data.size > MAX_BYTES) throw new Error('文件超过上限')
+							const buf = await data.arrayBuffer()
+							bytes = new Uint8Array(buf)
+							thumbB64 = bytesToBase64(bytes)
+							mime = data.type && data.type !== '' ? data.type : mime
+						} else {
+							if (it.file === null || typeof it.file.size !== 'number' || it.file.size === 0) throw new Error('文件为空')
+							if (it.file.size > MAX_BYTES) throw new Error('文件超过上限')
+							const buf = await it.file.arrayBuffer()
+							bytes = new Uint8Array(buf)
+						}
+						const res = await fillFileOnHost(savedPath, bytesToBase64(bytes), bridge.sessionId)
+						if (res && (res.missing === true || res.cancelled === true)) {
+							// 占位已被回收（用户叉掉卡片 / 删掉 chip），或写入期间用户刚放弃它。
+							// 两种都表示"这条不要了"→ 摘卡、不重试、不留孤儿。
+							detachFile(entryId)
+							retryHandlers.delete(entryId)
+							return
+						}
+						setEntryStatus(entryId, 'ready', {
+							size: typeof res.size === 'number' && res.size > 0 ? res.size : (bytes ? bytes.length : 0),
+							url: isImg && thumbB64 !== null ? ('data:' + mime + ';base64,' + thumbB64) : null,
+						})
+						retryHandlers.delete(entryId)
+					} catch (err) {
+						setEntryStatus(entryId, 'failed', { error: err && err.message ? err.message : String(err) })
+						retryHandlers.set(entryId, fillOnce)
+						if (typeof console !== 'undefined' && console.warn) console.warn('[dsh-file-attachment] fill failed', name, err)
+					}
+				}
+				await fillOnce()
+			}
+			// 分批并发执行，每批最多 FILL_CONCURRENCY 个。
+			void (async () => {
+				for (let i = 0; i < fillTasks.length; i += FILL_CONCURRENCY) {
+					await Promise.all(fillTasks.slice(i, i + FILL_CONCURRENCY).map((t) => runFillTask(t)))
+				}
+			})()
 			// 成功路径**一律不弹提示**：卡片出现在附件条上就是最好的确认，
 			// 再弹一个 toast 只是噪音（尤其拖入多个文件时会连成一串）。
 			// 只有「用户以为做成了、实际没做成」才需要说话：纯重复、纯失败。
