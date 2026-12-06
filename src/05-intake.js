@@ -17,6 +17,59 @@
 		const attached = new Map() // id -> { id, name, path, isImage, url, sessionId, kind?, text? }
 		const attachedListeners = new Set() // 变化订阅（FaAttachments 重渲染）
 		function emitAttached() { for (const fn of attachedListeners) { try { fn() } catch (err) { /* 忽略 */ } } }
+
+		// ---- 客户端审计：把「客户端的决定」也写进同一份日志 ----
+		//
+		// 三次同类 bug 全在客户端（卡片重复 / 图片消失 / 发送键被改坏），
+		// 而旧日志只有宿主侧 7 个埋点，客户端做了什么完全查不到。
+		//
+		// 设计约束：
+		//   1. **绝不影响主流程**：攒批 + 异步发，任何异常静默吞掉
+		//   2. 不刷屏：同一 (action+key) 在 CLIENT_AUDIT_DEDUPE_MS 内只记一次
+		//      （tick 每 200ms 跑一次，不去重会瞬间写满日志）
+		//   3. 上限保护：队列超过 CLIENT_AUDIT_MAX 条就丢弃最旧的
+		const CLIENT_AUDIT_DEDUPE_MS = 1500
+		const CLIENT_AUDIT_MAX = 200
+		const CLIENT_AUDIT_FLUSH_MS = 800
+		let clientAuditQueue = []
+		let clientAuditTimer = null
+		const clientAuditLastAt = new Map() // dedupeKey -> 上次记录时间
+
+		/**
+		 * 记一条客户端审计事件。
+		 * @param {string} action 事件名（会自动加 client. 前缀）
+		 * @param {object} data 任意可序列化字段（保持扁平，避免日志难读）
+		 * @param {string} [dedupeKey] 去重键；同键在窗口内只记一次
+		 */
+		function ca(action, data, dedupeKey) {
+			try {
+				const now = Date.now()
+				if (typeof dedupeKey === 'string' && dedupeKey !== '') {
+					const last = clientAuditLastAt.get(dedupeKey)
+					if (last !== void 0 && now - last < CLIENT_AUDIT_DEDUPE_MS) return
+					clientAuditLastAt.set(dedupeKey, now)
+				}
+				clientAuditQueue.push({ action, data: data === void 0 ? {} : data })
+				if (clientAuditQueue.length > CLIENT_AUDIT_MAX) clientAuditQueue = clientAuditQueue.slice(-CLIENT_AUDIT_MAX)
+				if (clientAuditTimer === null) {
+					clientAuditTimer = setTimeout(() => { clientAuditTimer = null; flushClientAudit() }, CLIENT_AUDIT_FLUSH_MS)
+				}
+			} catch (err) { /* 审计失败绝不影响主流程 */ }
+		}
+
+		/** 把攒下的客户端事件一次性发给宿主落盘。失败静默丢弃（不重试、不阻塞）。 */
+		function flushClientAudit() {
+			if (clientAuditQueue.length === 0) return
+			const items = clientAuditQueue
+			clientAuditQueue = []
+			try {
+				void fetch('/dsh-file-attachment/audit', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({ items }),
+				}).catch(() => { /* 忽略：宿主没开日志或网络异常 */ })
+			} catch (err) { /* 忽略 */ }
+		}
 		/**
 		 * 按路径查已登记的条目（去重判定用）。
 		 *
@@ -28,33 +81,297 @@
 		 * @param {string} sid 当前会话 id
 		 * @returns {object|null} 命中的条目
 		 */
+		/**
+		 * 把任意形态的路径规范成**唯一键**。
+		 *
+		 * 这是 0.27.0 的结构性改造核心：以前「同一个文件」的判定是
+		 * `e.path !== p` 的字符串精确比较，而路径至少有四种形态：
+		 *   1. 宿主返回的绝对反斜杠路径  C:\ws\a.png
+		 *   2. 正斜杠形态               C:/ws/a.png
+		 *   3. 官方 @ 补全插入的相对路径  a.png / sub/b.txt
+		 *   4. 反斜杠相对路径            a.png（同上，但可能带 .\ 前缀）
+		 * 任一处不同，去重就失效 → 同一文件建出两张卡。
+		 *
+		 * 规范化规则（只做**不会改变指向**的变换）：
+		 *   - 反斜杠统一成正斜杠（Windows 路径分隔符等价）
+		 *   - 去掉开头的 ./（相对路径的等价写法）
+		 *   - 折叠连续分隔符（C://a 与 C:/a 等价）
+		 *   - 盘符统一大写（c: 与 C: 等价）
+		 *   - 去掉尾部斜杠（目录 /a/ 与 /a 等价）
+		 *
+		 * **不做** resolve/realpath：那需要同步 IO 且会因文件不存在失败。
+		 * 相对路径与绝对路径**不合并**（语义不同，且相对路径要会话根才能解析），
+		 * 但它们各自的等价写法会被归并。
+		 *
+		 * @param {string} p 任意形态的路径
+		 * @returns {string} 规范化后的键；非法输入返回 ''
+		 */
+		function canonicalPath(p) {
+			if (typeof p !== 'string') return ''
+			let s = p.trim()
+			if (s === '') return ''
+			// 引号包裹（官方 @"path" 形态）先剥掉
+			if (s.charAt(0) === '"') {
+				s = s.slice(1)
+				if (s.charAt(s.length - 1) === '"') s = s.slice(0, -1)
+			}
+			// 反斜杠 → 正斜杠
+			s = s.replace(/\\/g, '/')
+			// 去开头 ./（可能多层）
+			s = s.replace(/^(?:\.\/)+/, '')
+			// 折叠连续分隔符（但保留 UNC 的前导 //）
+			const unc = s.startsWith('//')
+			s = s.replace(/\/{2,}/g, '/')
+			if (unc) s = '/' + s
+			// 去掉尾部斜杠（根路径除外）
+			if (s.length > 1 && s.charAt(s.length - 1) === '/') s = s.replace(/\/+$/, '')
+			// 盘符统一大写（c:/x → C:/x）
+			if (/^[a-z]:\//i.test(s)) s = s.charAt(0).toUpperCase() + s.slice(1)
+			return s
+		}
+
+		// 路径键 → 卡片 id 的双向索引。
+		//
+		// 为什么需要它：`attached` 是按 uuid 索引的，按路径查找必须遍历全表，
+		// 而遍历时用的又是字符串精确比较（见 canonicalPath 的说明）。
+		// 有了这张表，去重是 O(1)，且**唯一真相源就是规范键**。
+		//
+		// 键的构成带上 sessionId：不同会话引用同一路径可各自成卡（语义上合理），
+		// 但同一会话内同一路径只允许一张。
+		const attachedByKey = new Map() // `${sid}\u0000${canonicalPath}` -> cardId
+
+		// 合并时被丢弃的 id → 保留的 id。
+		//
+		// 为什么需要：上传流程在建卡时拿到 entryId，之后 fill 完成才用
+		// `setEntryStatus(entryId, {url, size})` 回填缩略图与大小。
+		// 若这张卡在合并里被丢弃，那个 entryId 就成了悬空引用，
+		// 回填会静默落空 —— 表现为"缩略图一直是破损图标"。
+		// 这里记下别名，让所有按 id 的操作都能找到真身。
+		const aliasIds = new Map() // 旧 id -> 保留 id
+
+		/** 把（可能已被合并掉的）id 解析成真实存在的卡片 id。 */
+		function resolveId(id) {
+			let cur = id
+			// 防御环状别名（正常不会出现，但别让脏数据把 UI 卡死）
+			for (let i = 0; i < 8; i += 1) {
+				const next = aliasIds.get(cur)
+				if (next === void 0 || next === cur) break
+				cur = next
+			}
+			return cur
+		}
+
+		/** 生成索引键。@param {string} p 路径 @param {string} sid 会话 id */
+		function pathKey(p, sid) {
+			const c = canonicalPath(p)
+			if (c === '') return ''
+			return String(sid || '') + '\u0000' + c
+		}
+
+		/** 按路径查已登记的条目（O(1)，走规范键索引）。 */
 		function findAttachedByPath(p, sid) {
-			if (typeof p !== 'string' || p === '') return null
-			for (const e of attached.values()) {
-				if (e.path !== p) continue
-				// 同一会话内算重复；空 sessionId（桥未就绪时粘贴）一律视为当前会话。
-				if (sid !== '' && e.sessionId !== '' && e.sessionId !== sid) continue
-				return e
+			const k = pathKey(p, sid)
+			if (k === '') return null
+			const id = attachedByKey.get(k)
+			if (id !== void 0) {
+				const e = attached.get(id)
+				if (e !== void 0) return e
+				// 索引指向已不存在的条目 → 清掉脏键（防御）
+				attachedByKey.delete(k)
+			}
+			// 兜底：空 sessionId 与具体 sessionId 互认（桥未就绪时粘贴的场景）
+			if (sid === '') {
+				for (const [k2, id2] of attachedByKey) {
+					const sep = k2.indexOf('\u0000')
+					if (sep < 0) continue
+					if (k2.slice(sep + 1) !== canonicalPath(p)) continue
+					const e2 = attached.get(id2)
+					if (e2 !== void 0) return e2
+				}
 			}
 			return null
 		}
+
+		/** 登记索引键。索引冲突时**保留先登记者**（先到先得，防止后建卡抢索引）。 */
+		function indexCard(entry) {
+			if (entry === null || entry === void 0) return
+			const k = pathKey(entry.path, entry.sessionId)
+			if (k === '' || !attachedByKey.has(k)) {
+				if (k !== '') attachedByKey.set(k, entry.id)
+			}
+		}
+
+		/** 摘索引键（仅当当前指向该条目时才删，避免误删别人的索引）。 */
+		function unindexCard(entry) {
+			if (entry === null || entry === void 0) return
+			const k = pathKey(entry.path, entry.sessionId)
+			if (k === '') return
+			if (attachedByKey.get(k) === entry.id) attachedByKey.delete(k)
+		}
+
+		/**
+		 * 登记一张附件卡。
+		 *
+		 * **0.27.0：这里补上了去重守卫。**（图片双卡的直接根因）
+		 *
+		 * 历史上只有 `attachReferencedPath` 有守卫，`attachFile` 没有。
+		 * 于是两条建卡路径顺序一对调（`syncReferencedCards` 抢跑在上传建卡之前），
+		 * 同一路径就会建出两张卡——日志实证 fa3(fa3) + fa4，6ms 内两张。
+		 *
+		 * 现在统一规则：**同一会话 + 同一规范路径，永远只有一张卡**。
+		 * 已存在时不新建，而是把「更完整的信息」合并进去：
+		 * 上传卡比引用卡多 url / 真实 size / upload 状态，所以以上传入参为准；
+		 * 同时把 `referenced` 降级为 false —— 它现在是插件上传的副本，
+		 * 该由上传生命周期管理，不再是"永不回收"的外部引用。
+		 *
+		 * @param {object} entry 待登记的卡片
+		 * @returns {object} 实际生效的卡片（可能是已存在那张）
+		 */
 		function attachFile(entry) {
 			// 上传状态：'uploading' | 'ready' | 'failed'
 			// 用占位机制后，卡片在上传开始前就存在，因此必须能表达"内容还没到位"。
 			if (entry.status === void 0) entry.status = 'ready'
 			if (entry.seen === void 0) entry.seen = false
 			if (entry.misses === void 0) entry.misses = 0
+			// referenced=true 表示这张卡来自「用户用 @ 引用的外部文件」，
+			// 不是本插件上传的副本。两者在回收语义上完全相反：
+			//   副本     → 草稿里没人引用了就可以删（释放空间）
+			//   外部引用 → **永远不删**，那是用户自己的文件
+			if (entry.referenced === void 0) entry.referenced = false
+
+			// ---- 去重守卫（本次改造的关键）----
+			const existing = findAttachedByPath(entry.path, entry.sessionId)
+			if (existing !== null) {
+				// 合并方向：**以上传卡为准**，因为它的信息更全
+				// （url 是本地生成的 base64 缩略图、size 是真实字节数、status 有上传态）。
+				//
+				// 0.27.2 修：这里以前只补 size，不补 url。
+				// 引用卡先建时它的 url 是 `/api/file?path=...`，而上传卡建卡时
+				// url 还是 null（缩略图要等 fill 完才生成），于是合并保留了
+				// 那条 /api/file —— 那个路由对附件目录路径不可用，
+				// <img> 加载失败，界面上就是**破损缩略图**。
+				// 现在改成：上传卡只要给了 url 就覆盖。
+				if (typeof entry.url === 'string' && entry.url !== '') existing.url = entry.url
+				if (typeof entry.size === 'number' && entry.size > 0) existing.size = entry.size
+				if (entry.status === 'uploading') existing.status = 'uploading'
+				else if (existing.status === 'uploading' && entry.status === 'ready') existing.status = 'ready'
+				if (entry.referenced === false) existing.referenced = false
+				// **关键：把旧 id 重定向到保留的卡片。**
+				// 上传流程后续会用 `setEntryStatus(旧id, ...)` 回填 url/size/status，
+				// 而旧 id 在合并后已从 attached 里消失 → 那些回填全部落空，
+				// 缩略图永远写不进去。这里记下别名，让 setEntryStatus 能找到真身。
+				if (entry.id !== existing.id) aliasIds.set(entry.id, existing.id)
+				ca('card.merge-upload', {
+					keptId: existing.id, droppedId: entry.id, path: entry.path,
+					size: existing.size, hasUrl: typeof existing.url === 'string' && existing.url !== '',
+					total: attached.size,
+				}, 'merge-up:' + entry.path)
+				emitAttached()
+				return existing
+			}
+
 			attached.set(entry.id, entry)
+			indexCard(entry)
+			ca('card.attach', {
+				id: entry.id, name: entry.name, path: entry.path,
+				isImage: entry.isImage === true, hasUrl: typeof entry.url === 'string' && entry.url !== '',
+				size: entry.size, referenced: entry.referenced === true, status: entry.status,
+				total: attached.size,
+			}, 'attach:' + entry.path)
 			emitAttached()
+			return entry
 		}
-		function detachFile(id) { if (attached.delete(id)) emitAttached() }
-		/** 改一条附件的上传状态并触发重渲染。 */
+		/**
+		 * 为「用户用 @ 引用、但不是插件上传」的文件补一张卡片。
+		 *
+		 * 用户的要求是：不管文件是拖进来的还是 @ 引用的，
+		 * 只要在输入框里存在这份引用，就该有对应的卡片。
+		 *
+		 * **安全底线（这是本函数唯一有风险的地方）：**
+		 * 这样建出来的卡必须标 `referenced: true`，
+		 * `requestRelease` / `pruneAttached` 见到它就绝不删文件。
+		 * 否则用户随手 @ 一下自己的源文件、再删掉 chip，
+		 * 就会把那个文件真删掉 —— 正面撞上 §6.1 的数据丢失雷区。
+		 *
+		 * @param {string} p 引用路径（绝对路径，或工作区相对路径）
+		 * @param {string} sid 会话 id
+		 * @param {string} label 显示名
+		 * @returns {object|null} 新建或已有的条目
+		 */
+		function attachReferencedPath(p, sid, label) {
+			if (typeof p !== 'string' || p === '') return null
+			if (typeof sid !== 'string' || sid === '') return null
+			// 已经由插件上传过（副本或零拷贝）→ 卡片已在，不重复建。
+			const existing = findAttachedByPath(p, sid)
+			if (existing !== null) return existing
+			const name = typeof label === 'string' && label !== '' ? label : (refBasename(p) || p)
+			const img = isImagePath(p)
+			const entry = {
+				id: 'fa' + (++faSeq),
+				name,
+				path: p,
+				isImage: img,
+				// **图片必须给 url，否则附件条会退化成文件卡。**
+				// 渲染分支是 `if (e.isImage && e.url)` → 缩略图，否则 → 240×64 文件卡。
+				// @ 引用原先 url 恒为 null，于是同一张图在聊天区是缩略图、
+				// 在输入框附件条里却显示成一张"文件卡"，视觉上重复且不像图片。
+				// 这里用宿主文件路由给缩略图（引用的是用户原文件，没有本地 base64 副本）。
+				url: img ? ('/api/file?path=' + encodeURIComponent(p)) : null,
+				// @ 引用只拿得到路径，大小要等失效探测（/stat）回来补。
+				// 走函数取值而不是直接读 refSizes 常量：该常量声明在 09-chat-render.js，
+				// 位置在本文件之后，直接访问会撞上 const 的暂时性死区（ReferenceError）。
+				size: knownRefSize(p),
+				sessionId: sid,
+				status: 'ready',
+				// 关键：标记为外部引用，永不回收
+				referenced: true,
+			}
+			attached.set(entry.id, entry)
+			indexCard(entry)
+			ca('card.attach-ref', {
+				id: entry.id, name: entry.name, path: entry.path,
+				canonical: canonicalPath(entry.path),
+				isImage: entry.isImage === true, hasUrl: entry.url !== null,
+				size: entry.size, total: attached.size,
+			}, 'attach-ref:' + entry.path)
+			emitAttached()
+			// **建卡后立即探测大小（force=true 绕过去重 TTL）。**
+			//
+			// size 的唯一来源是 /stat（引用卡只有路径，本地没有文件句柄）。
+			// 旧实现只在聊天区渲染时触发探测，于是草稿阶段的卡片
+			// 永远拿不到大小，界面上一律显示 "0B"。
+			//
+			// force 是必须的：TTL 的本意是省掉"重复确认存在性"的请求，
+			// 但这里要补的是**已知缺失的 size**，目的不同。
+			// 不绕 TTL 时，刚建卡的探测会被上一次探测挡掉，
+			// 表现就是"大小过好几秒才蹦出来"。
+			try { probeMissingRefs([p], true) } catch (err) { /* 忽略：探测失败不影响建卡 */ }
+			return entry
+		}
+		function detachFile(id) {
+			const realId = resolveId(id)
+			const e = attached.get(realId)
+			if (e !== void 0) unindexCard(e)
+			// 一并清掉指向它的别名，避免别名表长期膨胀
+			if (aliasIds.has(id)) aliasIds.delete(id)
+			for (const [from, to] of aliasIds) if (to === realId) aliasIds.delete(from)
+			if (attached.delete(realId)) emitAttached()
+		}
+		/** 改一条附件的上传状态并触发重渲染（支持合并遗留的旧 id）。 */
 		function setEntryStatus(id, status, extra) {
-			const e = attached.get(id)
+			// 走别名解析：合并后旧 id 已不在 attached 里，
+			// 但上传流程仍拿它来回填 url/size —— 不解析就会静默落空。
+			const realId = resolveId(id)
+			const e = attached.get(realId)
 			if (e === void 0) return
 			e.status = status
 			if (extra !== void 0 && extra !== null && typeof extra === 'object') {
-				for (const k of Object.keys(extra)) e[k] = extra[k]
+				for (const k of Object.keys(extra)) {
+					// 缩略图优先用非空值：合并时保留的可能是占位的 /api/file，
+					// 而上传卡回填的才是真正可用的 base64 缩略图。
+					if (k === 'url' && (extra[k] === null || extra[k] === undefined)) continue
+					e[k] = extra[k]
+				}
 			}
 			emitAttached()
 		}
@@ -106,11 +423,34 @@
 		 * @param {string} reason 触发原因（只用于 console 排查，不上报）
 		 */
 		function requestRelease(p, reason) {
-			if (!isManagedCopy(p)) return
+			if (!isManagedCopy(p)) {
+				// 外部路径（不在附件目录）从不回收，但记一条便于区分
+				// "是被拦住了" 还是 "根本没走到这里"
+				ca('release.skip-external', { path: p, reason: reason || '' }, 'rel-skip:' + p)
+				return
+			}
+			// **外部引用（@ 来的文件）永不回收。**
+			// 这类条目指向的是用户自己的文件，不是插件建的副本。
+			// 只要还有一条这样的卡指着它，就不能删——
+			// 哪怕同一个路径上恰好也有插件上传的副本（极罕见），也宁可留着。
+			for (const e of attached.values()) {
+				if (e.path === p && e.referenced === true) {
+					ca('release.skip-referenced', { path: p, reason: reason || '', cardId: e.id }, 'rel-ref:' + p)
+					return
+				}
+			}
 			// 仍有其它条目指向同一路径 → 不能删（宿主侧计数兜底，这里先短路省一次请求）
 			let refs = 0
 			for (const e of attached.values()) if (e.path === p) refs += 1
-			if (refs > 0) return
+			if (refs > 0) {
+				ca('release.skip-refs', { path: p, reason: reason || '', refs }, 'rel-refs:' + p)
+				return
+			}
+			// 真正要删了：这是最关键的一条——记录谁、为什么、调用栈
+			ca('release.request', {
+				path: p, reason: reason || '',
+				stack: (() => { try { return String(new Error().stack || '').split('\n').slice(1, 6).join(' | ') } catch (e) { return '' } })(),
+			})
 			void fetch('/dsh-file-attachment/release', {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
@@ -197,6 +537,20 @@
 			}
 			let changed = false
 			const doomed = []
+			// 这张快照是排查「卡片重复 / 图片消失」的核心证据：
+			// live 里有什么、卡片判断"在不在草稿里"，一眼可见。
+			// 只在**卡片集合或草稿引用集合发生实质变化**时记一条。
+			//
+			// 旧键把 occ.length 拼进去，而 occ.length 在输入过程中不断变化，
+			// 于是去重完全失效 —— 实测一分钟刷了 94 条，把真正的信号淹没了。
+			// 现在键只取「卡片 id 序列 + live 路径集合」，同一状态重复进入不再记录。
+			ca('prune.enter', {
+				sid, occCount: occ.length, sending: sending === true,
+				liveCount: live.size,
+				cards: [...attached.values()].map((e) => ({
+					name: e.name, seen: e.seen === true, ref: e.referenced === true,
+				})).slice(0, 10),
+			}, 'prune:' + sid + ':' + [...attached.keys()].join(',') + ':' + [...live].join('|'))
 			for (const [id, e] of attached) {
 				if (e.sessionId !== sid) continue
 				// 没有路径的条目不该按引用判定（正常情况下不会有）。
@@ -213,7 +567,9 @@
 				if (e.missSince === 0 || e.missSince === void 0) e.missSince = now
 				if (now - e.missSince < CHIP_GONE_MS) continue
 				attached.delete(id)
-				doomed.push(e)
+				// 外部引用（@ 来的文件）只摘卡、**绝不进 doomed**：
+				// doomed 是「要回收文件」的名单，而这不是插件建的副本。
+				if (e.referenced !== true) doomed.push(e)
 				changed = true
 			}
 			if (changed) emitAttached()

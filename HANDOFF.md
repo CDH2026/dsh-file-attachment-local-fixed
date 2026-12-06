@@ -1,7 +1,7 @@
 # 接手文档（HANDOFF）
 
 > 给下一个 agent 或未来自己看。只写「现在是什么样」「怎么改」「踩过什么坑」「还剩什么」。
-> **最后更新：2026-12-06，版本 0.22.1**，分支 `feat/zero-copy-and-paste`
+> **最后更新：2026-12-06，版本 0.23.0**，分支 `feat/zero-copy-and-paste`
 >
 > 这份文档在 0.22.1 时**整体重写过**：旧版停在 0.11.1，
 > 而 0.12~0.22 这十个版本重写了上传链路的核心（占位机制），并踩了三次数据丢失事故。
@@ -180,17 +180,33 @@ dsh-file-attachment-local-fixed/
 - 存在的路径 60s 内不重复问
 - **失效的路径 5s 后就重验**（让"恢复"立即可见）
 
-### 6.6 `remote.path` 不存在（0.22.1 修）
+### 6.6 打开文件踩了两层坑：API 名字错 ≠ 语义对（0.22.1 / 0.23.0）
 
-0.22.0 写成 `ctx.remote.path.open(...)`，运行时 toast："remote.path 不可用"。
-
-**正确的调用面在 session 作用域**：
+**第一层（0.22.0）：命名空间不存在。**
+写成 `ctx.remote.path.open(...)`，运行时 toast："remote.path 不可用"。
+正确调用面在 session 作用域：
 ```js
 ctx.remote.session.openWorkspacePath({ path, action? })  // → { ok }
 ctx.remote.session.canOpenWorkspacePath()                 // → { ok, value }
 ```
 且 `inject` 必须同时声明 `"remote"` 和 `"remote.session"`。
 参考官方 `@deepseek-ai/dsh-client-ui-open-in-app` 的 `OpenInAppPathController`。
+
+**第二层（0.23.0）：API 调对了，语义调错了。**
+`openWorkspacePath` 是「用**系统默认程序**打开」。点 `aaa.html` 弹出外部 Edge，
+用户要的是「在 dsh 里看一眼」。
+
+**用户说"打开这个文件"时，默认指的是侧边栏预览，不是外部程序。**
+正确入口是官方输入机 `openFile` 走的那条：
+```js
+ctx.sidebarRight.openResource(fileAddressFor(sessionId, cwd, path))
+```
+`openWorkspacePath` 只在「侧边栏不可用」和「用户按住 Ctrl 要求定位到文件管理器」
+这两种情况下才用。
+
+**教训**：光看 API 存在与否不够，要看**官方自己把它用在哪**。
+`openWorkspacePath` 的调用方是 `open-in-app`（"在 App 中打开"），
+而用户点 chip 的语义是"看内容" —— 两者不是一回事。
 
 ### 6.7 `setDraft` 会清空所有 Lexical 节点
 
@@ -227,11 +243,12 @@ cd ~/.dsh/plugins/dsh-file-attachment-local-fixed
 # 改完 src/ 任意模块后重建（必须）
 node tools/build-client.mjs
 
-# 四套回归测试（共 53 项）
+# 五套回归测试（共 91 项）
 node tools/test-text-name.mjs       # 9 项  粘贴文本命名
-node tools/test-host-dedupe.mjs     # 15 项 宿主：落盘/去重/占位/回收/并发
-node tools/test-card-lifecycle.mjs  # 18 项 客户端：卡片生命周期/延迟清扫
+node tools/test-host-dedupe.mjs     # 18 项 宿主：落盘/去重/占位/回收/并发
+node tools/test-card-lifecycle.mjs  # 21 项 客户端：卡片生命周期/延迟清扫
 node tools/test-send-button.mjs     # 11 项 发送键接管/回车拦截/label 识别
+node tools/test-open-in-sidebar.mjs # 32 项 chip/文件卡打开：资源地址 + 分支选择
 ```
 
 **打包安装**（版本号必须递增，否则 pnpm 跳过重装）：
@@ -290,28 +307,72 @@ export DSH_FILE_ATTACHMENT_AUDIT=1   # 临时排查，优先级更高，不用�
 
 ## 9. 当前未解决 / 待推进
 
-### 9.1 【最优先】chip 点击打开文件 —— 0.22.1 已改，**待真机验证**
+### 9.1 chip 点击打开文件 —— 0.23.0 已改为侧边栏预览
 
-0.22.0 用错了 API（`remote.path`），用户实测 toast："无法打开：remote.path 不可用"。
-0.22.1 已改成 `remote.session.openWorkspacePath` 并补上 `inject: "remote.session"`。
+**这一条踩了两层坑，读之前先看清两层是不同的错。**
 
-**验证要点**：
-1. 在聊天区点一个已发出的文件 chip，应调起系统默认程序
-2. 若仍失败，看 toast 的具体文案：
-   - "remote.session 不可用" → inject 没生效，检查 `03-state.js` 的 inject 数组
-   - "打开失败：xxx" → API 签名不对，对照 §6.6 官方源码
-3. 可以用一个 `aaa.html` 之类的无害文件测（应直接用浏览器打开）
+**第一层（0.22.0 → 0.22.1）：API 名字猜错。**
+0.22.0 写成 `ctx.remote.path.open(...)`，toast 报"remote.path 不可用"。
+正确命名空间是 `ctx.remote.session.openWorkspacePath`，且 inject 要同时声明
+`"remote"` 和 `"remote.session"`。
 
-### 9.2 Markdown 解析 —— 调研已做，结论是"没有现成程序"
+**第二层（0.22.1 → 0.23.0）：API 对了，但语义错了。**
+`openWorkspacePath` 是「用**系统默认程序**打开」。
+点 `aaa.html` 就弹出外部 Edge —— 用户要的是「在 dsh 里展示这个文件」。
+名字对了不等于意图对了。
 
-详见同目录 `markdown调研报告.md`。要点：
-- 本机无 pandoc/markdown，npm 依赖无 marked/markdown-it/micromark/remark
-- dsh 包内无独立解析包（两处"疑似命中"逐条核对均为误报）
-- 内置 `libreoffice-kit` **不支持输出 md**（只有 pdf/xlsx/ods/png/pptx/odt/docx/csv/txt）
+**正确做法**：走 dsh 官方输入机 `openFile` 的那条路
+（`dsh-client-ui-chat/lib/client.js` 会话作用域 inject）：
 
-**方向建议**：需求本质是「文档 → markdown」而非「markdown → html」。
-应该做 **docx/xlsx 自解析**（它们就是 `zip + XML`，`node:zlib` 即可，零新依赖），
-而不是去找一个并不存在的 markdown 解析器。
+```js
+const cwd = ctx.sessions.list.getSnapshot().byId[sessionId]?.cwd
+const url = fileAddressFor(sessionId, cwd, path)
+ctx.sidebarRight.openResource(url)      // ← 侧边栏预览，不是系统程序
+```
+
+即「把路径编译成 `dsh-resource://file/session/<sid>/<path>` 地址 → 交给 sidebarRight 认领」。
+
+**现行分层语义**（`09-chat-render.js` 的 `openRefTarget`）：
+
+| 触发 | 行为 |
+| --- | --- |
+| 文件夹、Ctrl/⌘+点击 | 系统文件管理器（侧边栏无法预览目录） |
+| 其余单击（chip / 文件卡） | **侧边栏预览**，不可用才退回系统程序 |
+
+**地址构造的三个易错点**（`fileResourceAddress`，已由测试锁定）：
+1. 工作区内的绝对路径要收敛成相对路径，否则侧边栏会当区外文件处理
+2. 按 `/` 分段 `encodeURIComponent`，**不能整串编码**（否则 `/` 变 `%2F`，解析不出层级）
+3. `%3A` 要还原成字面冒号 —— 官方 `encodeSegment` 就是这么写的。
+   不还原也能解码出正确路径，但地址串与官方不同 → **同一文件会开出两个 tab**
+
+会话 id 取 `props.sessionId`（ChatNode 槽直接注入），
+退回 `bridge.sessionId`（输入框桥，聊天区渲染可能早于它挂载）。
+
+### 9.2 Markdown 解析 —— 见 `markdown库选型报告.md`（0.23.0 重做调研）
+
+0.22.x 的结论是「没有现成程序」，方向建议做 docx/xlsx 自解析。
+0.23.0 重新调研后认为那个结论下得太早：**它只查了本机已装的东西，
+没查 npm 上有什么**。详见同目录的选型报告。
+
+### 9.2b `@` 引用体系 —— 插件不覆盖（诊断见 `Bug2-@引用体系诊断与方案.md`）
+
+用户的疑问："`@` 引用来的文件/文件夹/压缩包/媒体不在插件覆盖下，也没有文件卡"。
+
+**事实澄清**：`@` 补全由官方 `@deepseek-ai/dsh-client-ui-reference` 提供
+（`inputTriggers.registerSource({ trigger: '@', ... })`），
+走 `remote.fileReferences.list`（宿主文件系统查询）。
+插件配置里的类型白名单只作用于**文件选择器 `<input accept>`**，从来不是 `@` 的过滤器。
+压缩包/媒体一直能被 `@` 到，与插件无关。
+
+**插件确实有裂缝**：`09-chat-render.js` 的 `projectTextWithImages()` 会扫描所有
+`@token` 并渲染成插件自己的 chip，而且插件用 `key: 'user'` 整体 shadow 了官方
+ChatNode 渲染器 —— 于是**官方插入的引用也被插件接管渲染**。
+
+**建议方案 A**（尚未实施）：插件只处理自己 `attached` 表里登记过的路径，
+其余 `@token` 原样交给官方。收益是职责清晰 + 官方点击行为恢复。
+
+**不建议方案 B**（把 `@` 选中的文件塞进 `attached` 生成文件卡）：
+那会让用户正在用的原文件落进 §6.1 的回收语义，是又一起数据丢失事故的入口。
 
 ### 9.3 蓝字段收展 / 搜索（用户明确暂缓）
 
@@ -349,6 +410,7 @@ export DSH_FILE_ATTACHMENT_AUDIT=1   # 临时排查，优先级更高，不用�
 | 改 `aria-label` 标记上传态 | 下一轮认不出按钮（§6.3） |
 | 永久缓存失效标记 | 文件恢复后仍显示"已失效"（§6.5） |
 | `ctx.remote.path.open` | 该命名空间不存在，正确是 `remote.session`（§6.6） |
+| 用 `openWorkspacePath` 当"点击打开" | 那是**系统默认程序**，点 html 会弹 Edge。要侧边栏预览用 `sidebarRight.openResource`（§6.6） |
 | 自定义图标绑定 | 需求蔓延；已改为三套完善主题 + 备选徽标 |
 | 图标数据内联进 client.js | 曾让产物涨到 4.21 MB；已改为 `themes/` 由宿主下发 |
 | 「点击卡片切换删除线表示暂不发送」 | 判定为假需求 |

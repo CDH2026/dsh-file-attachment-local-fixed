@@ -42,21 +42,66 @@
 			}
 			return { text: texts.join(''), attachments, rest }
 		}
-		// 复刻 dsh projectUserText 的 @路径 正则（含引号形式），扫描 text 中的引用 token。
-		// 返回 [{ start, end, raw, path }]：raw=完整 token（含@），path=去 @ 与前导引号后的路径。
+		// 扫描用户消息正文里的引用 token。
+		//
+		// **这里必须与官方 dsh 的引用语法对齐，否则会抢走不属于本插件的引用。**
+		// 官方的引用共有三种形态（源码见 app.asar 内 dsh-client-ui-reference
+		// 与 dsh-session-reference）：
+		//
+		//   1. 会话 / 子智能体：`@[标签](dsh-session:<uri>)`   ← wire 格式，**不归本插件**
+		//   2. 普通文件：       `@C:/a/b.md`  或  `@"C:/a/my file.md"`
+		//   3. 文件夹：         `@C:/a/dir/`  或  `@"C:/a/my dir/`（**只有前引号，不闭合**）
+		//
+		// 第 3 种是最容易踩的坑：官方 formatFileMention 对带空格的目录返回
+		// `@"${path}`（注意没有收尾引号，好让补全继续下钻）。
+		// 旧的 `/@"[^"\n]+"/` 要求引号闭合 → 匹配失败 → 退到 `@[^\s]+`
+		// → 路径在第一个空格处被截断成 `@"C:/a/my`，既丢了后半截、引号也没剥掉，
+		// 最后去 stat/打开一个不存在的路径。
+		//
+		// 返回 [{ start, end, raw, path, kind, label }]：
+		//   kind='session' → 调用方必须原样放行（交还官方渲染）
+		//   kind='folder'  → 目录引用（预留：暂按文件 chip 展示，位置留着扩展）
+		//   kind='file'    → 普通文件引用
 		function scanRefTokens(text) {
 			const out = []
 			if (typeof text !== 'string' || text === '') return out
-			const re = /(^|\s)(\/[\w-]+(?=\s|$)|@"[^"\n]+"|@[^\s]+)/gu
+			// 会话引用先整体吃掉，避免被下面的路径分支误切。
+			// 官方 wire 正则：/@\[([^\]\n]+)\]\(dsh-session:[^)\s]+\)/uy
+			const sessionRe = /@\[([^\]\n]+)\]\(dsh-session:[^)\s]*\)/gu
+			const taken = []
+			let sm = null
+			while ((sm = sessionRe.exec(text)) !== null) {
+				taken.push([sm.index, sm.index + sm[0].length])
+				out.push({
+					start: sm.index, end: sm.index + sm[0].length,
+					raw: sm[0], path: '', kind: 'session', label: sm[1],
+				})
+			}
+			const overlapsSession = (a, b) => {
+				for (const r of taken) if (a < r[1] && b > r[0]) return true
+				return false
+			}
+			// 路径分支：
+			//   /@"[^"\n]*"?/  引号可选闭合（兼容官方的开引号目录形态）
+			//   /@[^\s]+/      无引号普通路径
+			const re = /(^|\s)(@"[^"\n]*"?|@[^\s]+)/gu
 			let m = null
 			while ((m = re.exec(text)) !== null) {
 				const tokenStart = m.index + (m[1] || '').length
 				const raw = m[2]
-				if (typeof raw !== 'string' || raw.charAt(0) !== '@') continue // /name 是 skill/command，保持文本
+				if (typeof raw !== 'string' || raw.charAt(0) !== '@') continue
+				if (overlapsSession(tokenStart, tokenStart + raw.length)) continue
 				let path = raw.slice(1)
-				if (path.charAt(0) === '"' && path.length > 1 && path.charAt(path.length - 1) === '"') path = path.slice(1, -1)
-				out.push({ start: tokenStart, end: tokenStart + raw.length, raw, path })
+				// 剥掉引号：闭合的 `"x"` 与官方的开引号 `"x` 都要处理
+				if (path.charAt(0) === '"') {
+					path = path.slice(1)
+					if (path.charAt(path.length - 1) === '"') path = path.slice(0, -1)
+				}
+				if (path === '') continue
+				const kind = path.charAt(path.length - 1) === '/' ? 'folder' : 'file'
+				out.push({ start: tokenStart, end: tokenStart + raw.length, raw, path, kind, label: '' })
 			}
+			out.sort((a, b) => a.start - b.start)
 			return out
 		}
 		// 复刻 dsh IconBrowseOutline16 的 SVG path（16×16 viewBox，文件浏览图标，currentColor）
@@ -97,6 +142,81 @@
 		const missingRefs = new Map() // path -> 首次发现失效的时间戳
 		const probedAt = new Map()    // path -> 上次探测的时间戳（存在或不存在都记）
 
+		// 引用路径 → 文件字节数。
+		//
+		// 「@ 引用」建的卡片本来只有一个路径，拿不到大小（卡片上显示空）。
+		// 失效探测本来就要 stat 一遍，顺手把 size 带回来填上，零额外成本。
+		// 建卡后若该路径已有已知大小，直接取用，省一次异步等待。
+		const refSizes = new Map()
+		// 宿主判定为目录的路径（规范键）。
+		// 用来在上传前拦掉"把文件夹当文件"的情形。
+		const knownDirs = new Set()
+		// 宿主确认为「普通文件」的路径（规范键）：与 knownDirs 互斥，
+		// 用来避免对同一路径反复探测。
+		const knownFiles = new Set()
+		/**
+		 * 该路径是否已被宿主确认为目录。
+		 * @param {string} p 路径
+		 * @returns {boolean}
+		 */
+		function isKnownDir(p) {
+			const k = canonicalPath(p)
+			return k !== '' && knownDirs.has(k)
+		}
+
+		/**
+		 * 同步等待一次目录探测：把 paths 里确实是目录的记进 knownDirs。
+		 *
+		 * 与 probeMissingRefs 的区别：那个是"发出去就不管"的后台探测，
+		 * 这个**必须等结果**——上传流程要立刻知道该不该跳过。
+		 * 所以单独实现，不污染后台探测的排队逻辑。
+		 *
+		 * 失败时静默返回（宁可按原逻辑放行，也不因为探测失败挡住用户上传）。
+		 *
+		 * @param {string[]} paths 待判定路径
+		 * @returns {Promise<void>}
+		 */
+		async function probeDirs(paths) {
+			const list = (Array.isArray(paths) ? paths : [])
+				.filter((p) => typeof p === 'string' && p !== '')
+				.slice(0, 500)
+			// 已知的直接跳过，避免重复问
+			const need = list.filter((p) => {
+				const k = canonicalPath(p)
+				return k !== '' && !knownDirs.has(k) && !knownFiles.has(k)
+			})
+			if (need.length === 0) return
+			try {
+				const res = await fetch('/dsh-file-attachment/stat', {
+					method: 'POST',
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({ paths: need, root: currentWorkspaceRoot(chatSessionId) || '' }),
+				})
+				const env = await res.json()
+				const v = env && env.ok === true ? env.value : null
+				if (v === null) return
+				const dirSet = new Set((Array.isArray(v.dirs) ? v.dirs : []).map(canonicalPath))
+				const fileSet = new Set((Array.isArray(v.present) ? v.present : [])
+					.filter((p) => !dirSet.has(canonicalPath(p))).map(canonicalPath))
+				for (const k of dirSet) if (k !== '') knownDirs.add(k)
+				for (const k of fileSet) if (k !== '') knownFiles.add(k)
+			} catch (err) { /* 探测失败：按原逻辑放行 */ }
+		}
+		/**
+		 * 取某个引用路径的已知大小（未知返回 0）。
+		 *
+		 * 提供这个函数而不是让 05-intake.js 直接读 refSizes：
+		 * 05 在本文件之前求值，直接引用 const 会撞暂时性死区。
+		 * 函数声明会提升，且真正调用发生在建卡时（远晚于模块求值），因此安全。
+		 * @param {string} p 绝对路径
+		 * @returns {number} 字节数，未知为 0
+		 */
+		function knownRefSize(p) {
+			if (typeof p !== 'string' || p === '') return 0
+			const v = refSizes.get(p)
+			return typeof v === 'number' && v >= 0 ? v : 0
+		}
+
 		// 聊天区**渲染过的引用路径**集合。
 		//
 		// 这是"这条附件是否真的发出去了"的唯一可靠证据：
@@ -106,14 +226,43 @@
 		// 用途见 08-icons.js 的 pendingSweep：草稿清空后延迟确认，
 		// 只有**没进过聊天区**的条目才回收，从而在不误删发送文件的前提下
 		// 也能清理"全选删除"留下的孤儿。
+		//
+		// **0.27.0：存规范键而不是原始字符串。**
+		// 旧实现存原样字符串，而删除判据也用原样字符串比对；同一文件
+		// 在"渲染时看到的形态"和"建卡时存的形态"不一致就永久判错误删。
+		// 现在两处都走 canonicalPath()，写与读用同一把尺子。
 		const sentPaths = new Set()
-		/** 登记一个已在聊天区渲染过的引用路径。 */
+		/** 登记一个已在聊天区渲染过的引用路径（存规范键）。 */
 		function markSentPath(p) {
-			if (typeof p === 'string' && p !== '') sentPaths.add(p)
+			const k = canonicalPath(p)
+			if (k !== '') sentPaths.add(k)
+		}
+		/** 该路径是否曾出现在聊天区（按规范键比对）。 */
+		function hasSentCanonical(p) {
+			const k = canonicalPath(p)
+			if (k === '') return false
+			return sentPaths.has(k)
 		}
 		const PROBE_OK_TTL = 60 * 1000        // 存在的：1 分钟内不重复问
 		const PROBE_MISS_TTL = 5 * 1000       // 失效的：5 秒后重验（可能是刚补回来的）
 		let statInFlight = false
+		// 探测飞行中攒下的待查路径（见 probeMissingRefs 的排队说明）
+		let pendingProbe = []
+		// 下一次探测是否绕过去重 TTL（建卡补 size 时用）
+		let pendingProbeForce = false
+		// 本次探测的发出时刻：用于「卡死自愈」——
+		// 若某次 fetch 因为宿主重启/网络异常一直没有 settle，
+		// statInFlight 会永久为真，之后所有探测都被挡掉（size 再也补不上）。
+		// 超过 STAT_INFLIGHT_MAX_MS 就强制放行一次。
+		let statStartedAt = 0
+		const STAT_INFLIGHT_MAX_MS = 15000
+		/** 复位探测排队状态（仅供测试；生产不需要调用）。 */
+		function pendingProbeReset() {
+			pendingProbe = []
+			pendingProbeForce = false
+			statInFlight = false
+			statStartedAt = 0
+		}
 		const statSubscribers = new Set() // 失效集合变化时触发重渲染
 
 		/** 通知所有订阅者：失效集合变了。 */
@@ -121,17 +270,53 @@
 			for (const fn of statSubscribers) { try { fn() } catch (err) { /* 忽略 */ } }
 		}
 		/**
-		 * 批量探测引用是否存在。
+		 * 批量探测引用是否存在（并顺带取回大小）。
+		 *
+		 * **0.27.0：并发时不丢请求，改为排队合并。**
+		 *
+		 * 旧实现开头是 `if (statInFlight) return` —— 有探测在飞就**直接丢弃**
+		 * 本次请求。以前只有聊天区渲染会调用，频率低所以问题不明显；
+		 * 现在每次建引用卡都要探测拿 size，一丢就等于 size 永远补不上
+		 * （界面上一直是 "0B"）。
+		 *
+		 * 改成：飞行中就把路径攒进 pendingProbe，等本次返回后再发一次。
+		 *
 		 * @param {string[]} paths 绝对路径
+		 * @param {boolean} [force] 是否绕过 TTL（建卡补 size 时传 true）
 		 */
-		function probeMissingRefs(paths) {
-			if (statInFlight) return
+		function probeMissingRefs(paths, force) {
+			if (typeof paths !== 'undefined' && Array.isArray(paths)) {
+				for (const p of paths) {
+					if (typeof p === 'string' && p !== '') pendingProbe.push(p)
+				}
+			}
+			if (force === true) pendingProbeForce = true
+			if (statInFlight) {
+				// 卡死自愈：上一次 fetch 迟迟不 settle 时，不能让队列永久堵住。
+				const stuck = statStartedAt !== 0 && (Date.now() - statStartedAt) > STAT_INFLIGHT_MAX_MS
+				if (!stuck) return // 正常飞行中：已入队，等回来再发
+				// 判定为卡死 → 放行本次，重置状态
+				statInFlight = false
+				statStartedAt = 0
+			}
+			// 从待发队列取，去重后按 TTL 过滤
+			const queued = pendingProbe
+			pendingProbe = []
+			const bulk = pendingProbeForce
+			pendingProbeForce = false
 			const now = Date.now()
 			const fresh = []
-			for (const p of paths) {
+			const seen = new Set()
+			for (const p of queued) {
 				if (typeof p !== 'string' || p === '') continue
+				if (seen.has(p)) continue
+				seen.add(p)
 				const last = probedAt.get(p)
-				if (last !== void 0) {
+				// bulk=true（新建卡片触发）：绕过 TTL。
+				// 这类探测的目的是**补已知缺失的信息（size）**，
+				// 而 TTL 的本意是省掉"重复确认存在性"的请求，两者目的不同。
+				// 不去掉 TTL 会让"刚建卡"的探测被上一次探测挡掉，size 迟迟不出现。
+				if (last !== void 0 && !bulk) {
 					// 失效的要频繁重验，存在的可以久一点。
 					const ttl = missingRefs.has(p) ? PROBE_MISS_TTL : PROBE_OK_TTL
 					if (now - last < ttl) continue
@@ -141,10 +326,14 @@
 			}
 			if (fresh.length === 0) return
 			statInFlight = true
+			statStartedAt = Date.now()
 			void fetch('/dsh-file-attachment/stat', {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
-				body: JSON.stringify({ paths: fresh.slice(0, 500) }),
+				// root：官方 @ 补全插入的是工作区**相对**路径，宿主需要它来解析。
+				// 之前没带这个字段 → 相对路径按宿主进程 cwd 解析 → 必然 ENOENT
+				// → 用户明明引用的是个活文件，chip 却被标成"已失效"（删除线）。
+				body: JSON.stringify({ paths: fresh.slice(0, 500), root: currentWorkspaceRoot(chatSessionId) || '' }),
 			}).then((r) => r.json()).then((env) => {
 				const v = env && env.ok === true ? env.value : null
 				if (v === null || !Array.isArray(v.missing)) return
@@ -156,18 +345,67 @@
 				for (const p of (Array.isArray(v.present) ? v.present : [])) {
 					if (missingRefs.delete(p)) changed = true
 				}
-				if (changed) emitMissingChange()
+				// 记录宿主判定的目录。
+				//
+				// 用途：粘贴/拖入时若把文件夹当成文件，会建出 0 字节占位孤儿。
+				// 客户端拿到这份清单后，就能在**上传前**把真目录挑出来，
+				// 不再靠扩展名或名字去猜。
+				if (Array.isArray(v.dirs)) {
+					for (const p of v.dirs) {
+						if (typeof p !== 'string' || p === '') continue
+						const k = canonicalPath(p)
+						if (k !== '') knownDirs.add(k)
+					}
+				}
+				// 回填文件大小：@ 引用建的卡片只拿到路径，本来不知道多大。
+				// 宿主这次 stat 已经拿到 size，顺手带回来就不用再请求一次。
+				if (v.sizes !== null && typeof v.sizes === 'object') {
+					for (const p of Object.keys(v.sizes)) {
+						const size = v.sizes[p]
+						if (typeof size !== 'number' || size < 0) continue
+						refSizes.set(p, size)
+						// 该路径若已有卡片且卡片还没有大小 → 补上并重渲染。
+						// **按规范键比对**：宿主回的 path 与卡片里存的 path
+						// 可能一个正斜杠一个反斜杠，精确比较会漏掉。
+						const kp = canonicalPath(p)
+						for (const e of attached.values()) {
+							if (canonicalPath(e.path) !== kp) continue
+							if (e.size === 0 || e.size === void 0) {
+								e.size = size
+								changed = true
+							}
+						}
+					}
+				}
+				if (changed) {
+					// **两条订阅通道都要通知。**
+					//
+					// 旧实现只调 emitMissingChange()，那个只通知 statSubscribers
+					// （聊天区 chip 的失效标记）。而输入框附件条 FaAttachments
+					// 订阅的是 attachedListeners，收不到这条通知——
+					// 于是卡片大小要等下一次 emitAttached（tick/prune 顺带触发）才刷新，
+					// 用户看到的效果就是"大小过一会儿才蹦出来"。
+					// 这不是网络慢，是通知发错了频道。
+					emitMissingChange()
+					emitAttached()
+				}
 			}).catch((err) => { /* 探测失败就当全部存在，不打扰用户 */ })
-				.finally(() => { statInFlight = false })
+				.finally(() => {
+					statInFlight = false
+					// **关键：飞行中攒下的路径要接着发。**
+					// 少了这一步，并发期间的探测请求会被永久搁置，
+					// 表现就是"卡片大小一直是 0B"。
+					if (pendingProbe.length > 0) probeMissingRefs([])
+				})
 		}
 
 		/**
 		 * 渲染一个文件的 @引用 chip（聊天区已发出的消息里）。
 		 *
-		 * 交互：
-		 *   - 单击 → 用系统默认程序打开该文件
+		 * 交互（0.23.0 起）：
+		 *   - 单击 → **在 dsh 右侧边栏预览**（与官方 @路径 语义一致）
 		 *   - Ctrl/⌘ + 单击 → 在文件管理器中显示（定位到该文件）
-		 *   - 文件夹 → 单击直接在文件管理器打开
+		 *   - 文件夹 → 单击直接在文件管理器打开（侧边栏没法预览目录）
 		 *   - 已失效 → 点击无害提示，不尝试打开
 		 *
 		 * 之前 chip 是纯展示（不可点），用户只能复制路径自己去打开，
@@ -175,10 +413,14 @@
 		 *
 		 * @param {string} raw 原始 token（含 @）
 		 * @param {string} path 绝对路径
+		 * @param {'file'|'folder'|'session'} [kind] 扫描器判定的引用类型
 		 */
-		function renderRefChip(raw, path) {
+		function renderRefChip(raw, path, kind) {
 			const name = refBasename(path)
-			const isFolder = raw.charAt(raw.length - 1) === '/' || path.charAt(path.length - 1) === '/'
+			// kind 由 scanRefTokens 统一判定（已处理官方的开引号目录形态）。
+			// 兜底再按末尾斜杠判一次，兼容只拿到裸路径的调用。
+			const isFolder = kind === 'folder'
+				|| raw.charAt(raw.length - 1) === '/' || path.charAt(path.length - 1) === '/'
 			const missing = !isFolder && missingRefs.has(path)
 			const onClick = (ev) => {
 				if (ev !== null && ev !== void 0 && typeof ev.stopPropagation === 'function') ev.stopPropagation()
@@ -187,11 +429,14 @@
 					return
 				}
 				const reveal = ev !== null && ev !== void 0 && (ev.ctrlKey === true || ev.metaKey === true)
-				void openPathInSystem(path, isFolder || reveal ? 'reveal' : 'open')
+				// 0.23.0：文件夹与 Ctrl+点击走系统；其余**先给侧边栏预览**。
+				// 之前这里直接 openPathInSystem，点 .html 就弹外部 Edge —— 那不是用户的意图。
+				if (isFolder || reveal) openRefTarget(path, 'reveal')
+				else openRefTarget(path, 'auto')
 			}
 			const tip = missing
 				? raw + '\n（文件已不存在）'
-				: raw + (isFolder ? '\n点击在文件管理器中打开' : '\n点击用默认程序打开 · Ctrl+点击在文件夹中显示')
+				: raw + (isFolder ? '\n点击在文件管理器中打开' : '\n点击在侧边栏预览 · Ctrl+点击在文件夹中显示')
 			return react.createElement('span', {
 				title: tip,
 				onClick,
@@ -282,6 +527,111 @@
 		let chatCtxRef = null
 
 		/**
+		 * 正在渲染的那条消息所属的会话 id。
+		 *
+		 * 为什么不直接用 bridge.sessionId：那个值由输入框的 FaBridge 组件写入，
+		 * 只在输入框挂载时有效。聊天区渲染走的是 ChatNode 槽，宿主直接给了
+		 * props.sessionId（standardProps 里的 `sessionId: SessionId`），
+		 * 比桥更直接、也更准确（历史消息滚动时不会错位到别的会话）。
+		 */
+		let chatSessionId = ''
+
+		// ---- 在 dsh 右侧边栏打开文件（0.23.0 起的**首选**方式）----
+		//
+		// 官方输入机里点 @路径 走的就是这条路，源码在 app.asar 内
+		// dsh-client-ui-chat/lib/client.js 的会话作用域 inject：
+		//
+		//     openFile: async (path, options) => {
+		//       const cwd = ctx.sessions.list.getSnapshot().byId[sessionId]?.cwd
+		//       const url = fileAddressFor(sessionId, cwd, path)
+		//       ctx.sidebarRight.openResource(url)
+		//     }
+		//
+		// 也就是「把路径编译成 dsh-resource:// 地址 → 交给 sidebarRight 认领」。
+		// 之前插件直接调 openWorkspacePath（系统默认程序），对 .html/.pdf/.png
+		// 这类有系统关联的扩展名就会弹外部浏览器——那不是用户要的语义。
+
+		/** 当前会话的工作区根（sidebarRight 地址需要它把绝对路径收敛成会话相对路径）。 */
+		function currentWorkspaceRoot(sid) {
+			try {
+				const ctx = chatCtxRef
+				if (ctx === null || ctx === void 0 || typeof ctx.get !== 'function') return void 0
+				if (typeof sid !== 'string' || sid === '') return void 0
+				const sessions = ctx.get('sessions')
+				if (sessions === null || sessions === void 0 || !sessions.list) return void 0
+				const snap = sessions.list.getSnapshot()
+				const summary = snap && snap.byId ? snap.byId[sid] : void 0
+				const cwd = summary ? summary.cwd : void 0
+				return typeof cwd === 'string' && cwd !== '' ? cwd : void 0
+			} catch (err) { return void 0 }
+		}
+
+		/**
+		 * 把本地路径编译成 dsh-resource://file/session/<sid>/<path> 地址。
+		 *
+		 * 逐字复刻 app.asar 内 util/workspace-path 的 fileAddressFor：
+		 *   - 反斜杠统一成 /，去掉前导 ./
+		 *   - 绝对路径若落在工作区内 → 收敛成相对路径
+		 *   - 绝对路径在区外 / 无工作区 → 原样保留（仍是 session 作用域）
+		 *   - 路径按段 encodeURIComponent，但 `:` 保留字面量（盘符不能被编码）
+		 */
+		function fileResourceAddress(sessionId, cwd, p) {
+			const enc = (s) => encodeURIComponent(s).replace(/%3A/gi, ':')
+			const norm = String(p).replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+			const isAbs = /^[A-Za-z]:\//.test(norm) || norm.startsWith('//') || norm.startsWith('/')
+			let rel = norm
+			if (isAbs && typeof cwd === 'string' && cwd !== '') {
+				const root = cwd.replace(/\\/g, '/').replace(/\/+$/, '')
+				if (root !== '' && norm === root) rel = ''
+				else if (root !== '' && norm.startsWith(root + '/')) rel = norm.slice(root.length + 1)
+			}
+			return 'dsh-resource://file/session/' + enc(String(sessionId)) + '/' + rel.split('/').map(enc).join('/')
+		}
+
+		/**
+		 * 在右侧边栏打开一个文件（与 dsh 官方 @路径 / 文件链接同一套语义）。
+		 * @param {string} p 绝对路径
+		 * @returns {boolean} 是否成功把请求交给了侧边栏
+		 */
+		function openPathInSidebar(p) {
+			if (typeof p !== 'string' || p === '') return false
+			const ctx = chatCtxRef
+			if (ctx === null || ctx === void 0 || typeof ctx.get !== 'function') return false
+			let sidebar = null
+			try { sidebar = ctx.get('sidebarRight') } catch (err) { sidebar = null }
+			if (sidebar === null || sidebar === void 0 || typeof sidebar.openResource !== 'function') return false
+			// 会话 id 优先取 ChatNode 槽直接给的 props.sessionId，
+			// 退而求其次才是输入框桥（聊天区渲染可能早于输入框挂载）。
+			const sid = chatSessionId !== '' ? chatSessionId : bridge.sessionId
+			if (typeof sid !== 'string' || sid === '') return false
+			try {
+				sidebar.openResource(fileResourceAddress(sid, currentWorkspaceRoot(sid), p))
+				return true
+			} catch (err) { return false }
+		}
+
+		/**
+		 * 打开一个引用目标的统一入口。
+		 *
+		 * 语义分层（这是 0.23.0 修正的核心）：
+		 *   - 文件夹 / 强制 reveal（Ctrl+点击）→ 交给系统文件管理器，侧边栏没法预览目录
+		 *   - 其余一律**先走侧边栏预览**，侧边栏不可用才退回系统默认程序
+		 *
+		 * 0.22.x 直接把「点击」接到系统默认程序，导致点 .html 弹出 Edge，
+		 * 而用户的意图是「在 dsh 里看一眼这个文件」。
+		 *
+		 * @param {string} p 绝对路径
+		 * @param {'auto'|'system'|'reveal'} mode auto=侧边栏优先；system=强制系统程序；reveal=文件管理器定位
+		 */
+		function openRefTarget(p, mode) {
+			if (typeof p !== 'string' || p === '') return
+			if (mode === 'reveal') { void openPathInSystem(p, 'reveal'); return }
+			if (mode === 'system') { void openPathInSystem(p, 'open'); return }
+			if (openPathInSidebar(p)) return
+			void openPathInSystem(p, 'open')
+		}
+
+		/**
 		 * 用系统默认程序打开一个绝对路径。
 		 * @param {string} p 绝对路径
 		 * @param {'open'|'reveal'} action 打开 / 在文件管理器中显示
@@ -355,13 +705,24 @@
 			const refPaths = []
 			for (const tk of tokens) {
 				if (tk.start > cursor) parts.push(react.createElement('span', { key: 't' + cursor }, text.slice(cursor, tk.start)))
+				// 会话 / 子智能体引用：**原样放行，绝不接管**。
+				//
+				// 这类引用的 wire 形态是 `@[标签](dsh-session:<uri>)`，
+				// 由官方 dsh-session-reference 管理，渲染成官方 Session chip。
+				// 插件曾把它整串当成文件路径渲染（算出 `[标签](dsh-session:...)`
+				// 还配了个文件图标），既是错误的展示，也根本不该由插件负责。
+				if (tk.kind === 'session') {
+					parts.push(react.createElement('span', { key: 's' + tk.start }, tk.raw))
+					cursor = tk.end
+					continue
+				}
 				if (isImagePath(tk.path)) {
 					refPaths.push(tk.path)
 					parts.push(react.createElement('span', { key: 'i' + tk.start }, renderImageThumb(tk.path, tk.raw)))
 				} else {
 					// 图片也参与失效探测：缩略图加载失败时同样难看，先统一收集。
 					refPaths.push(tk.path)
-					parts.push(react.createElement('span', { key: 'r' + tk.start }, renderRefChip(tk.raw, tk.path)))
+					parts.push(react.createElement('span', { key: 'r' + tk.start }, renderRefChip(tk.raw, tk.path, tk.kind)))
 				}
 				cursor = tk.end
 			}
@@ -406,6 +767,9 @@
 			const data = node ? node.data : null
 			const content = data ? data.content : []
 			const renderMessageImages = props && props.renderMessageImages
+			// 记录本条消息所属会话：chip / 文件卡点击时用它构造 dsh-resource 地址。
+			// 只在渲染期赋值——chip 的点击回调远晚于渲染，读到的一定是最近一次渲染的值。
+			if (props && typeof props.sessionId === 'string' && props.sessionId !== '') chatSessionId = props.sessionId
 			const { text, attachments, rest } = contentParts(content)
 			const showBubble = text !== '' || rest.length > 0
 			const [copied, setCopied] = react.useState(false)

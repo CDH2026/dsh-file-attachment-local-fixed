@@ -40,6 +40,30 @@
 			+ '.dfa-meta-action{color:var(--dsw-alias-state-business-primary,#4d6bfe)}'
 			+ '.dfa-fallback{color:var(--dfa-fallback-fg,#4a86e8)}'
 			+ '@media (prefers-color-scheme:dark){.dfa-fallback{color:var(--dfa-fallback-fg-dark,#5b9bf8)}}'
+			// ---- 上传中「临时接管」（0.28.0 重做）----
+			//
+			// 语义：上传期间**临时**把发送键的显示权拿过来，上传一结束立刻交还。
+			// 动机只有一条：防止用户在半成品状态下误发。
+			//
+			// **这次是真接管，不是叠一层皮。**
+			// 接管时把官方子节点整体挪进一个隐藏容器（不删除、不叠加），
+			// 换上插件自己的弧线 spinner；交还时把原节点原样放回去。
+			// 这样既没有"官方箭头和转圈叠在一起"的重影，
+			// 也不会像 0.25.x 那样抹掉官方内容后还原不回来。
+			//
+			// 弧线而非缺口圆环：SVG stroke-dasharray 画一段约 30% 的弧，
+			// 与 dsh 官方 spinner 的视觉语言一致。
+			+ '[data-dfa-uploading="1"]{position:relative;pointer-events:none;'
+			+ 'background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#4d6bfe) 55%,transparent);'
+			+ 'overflow:hidden}'
+			// 官方原内容：留在 DOM 里（便于原样还原），但不显示、不占位
+			+ '[data-dfa-uploading="1"]>.dfa-takeover-held{display:none!important}'
+			// 插件接管层：绝对定位盖满，只放 spinner
+			+ '[data-dfa-uploading="1"]>.dfa-takeover-visual{'
+			+ 'position:absolute;inset:0;display:flex;align-items:center;justify-content:center}'
+			+ '[data-dfa-uploading="1"]>.dfa-takeover-visual svg{display:block}'
+			+ '@media (prefers-reduced-motion:reduce){'
+			+ '[data-dfa-uploading="1"]>.dfa-takeover-visual svg{animation:none!important}}'
 		// 幂等注入：同一 profile 内多次加载只留一个 style 节点（官方同款 data-plugin-css 去重）。
 		function ensureFaCss() {
 			if (typeof document === 'undefined' || document.head === null) return

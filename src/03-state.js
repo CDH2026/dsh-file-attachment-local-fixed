@@ -12,8 +12,12 @@
 			// 与官方 @deepseek-ai/dsh-client-ui-open-in-app 同一套远程能力。
 			"remote",
 			// session 作用域的远程命名空间：openWorkspacePath / canOpenWorkspacePath 都在这里，
-			// 不在 remote.path 上（踩过坑，见 HANDOFF §7）。
-			"remote.session"
+			// 不在 remote.path 上（踩过坑，见 HANDOFF §6.6）。
+			"remote.session",
+			// 右侧边栏：chip / 文件卡点击的**首选**打开方式。
+			// 官方输入机的 openFile 走的就是 ctx.sidebarRight.openResource(地址)，
+			// 见 app.asar 内 dsh-client-ui-chat 的 inject：(path) => { ... openResource(url) }。
+			"sidebarRight"
 		]
 
 		// ---- 模块级状态：document 监听器 / dock 槽（同步桥）/ overlay 槽（toast）共享 ----

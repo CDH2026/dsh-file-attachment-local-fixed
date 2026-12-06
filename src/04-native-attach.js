@@ -87,11 +87,18 @@
 				reconcileMobileFileUpload() // 双📎对调：host 原生📎在则隐藏 dsh-web-mobile 注入的
 			}
 			scan()
+			// 事件驱动：只在 DOM 真正变化时重扫。
+			//
+			// 旧实现另有一个 `setInterval(scan, 1500)` 兜底，注释说
+			// "MutationObserver 偶发漏报（同一帧内大段替换）时保底"。
+			// 但观察配置已经是 { childList: true, subtree: true }——
+			// 整棵子树的新增/删除都会触发，不存在"同一帧替换收不到"的情形
+			// （同帧多次变更会被合并成一次回调，但那次回调一定会来）。
+			// 那个 1500ms 定时器实质上是在空转：每 1.5 秒遍历一次全文档
+			// 查 file input，绝大多数时候什么也没变。去掉它不损失任何正确性。
 			const mo = new MutationObserver(() => scan())
 			try { mo.observe(body, { childList: true, subtree: true }) } catch (err) { /* 忽略 */ }
-			// 兜底定时重扫：MutationObserver 偶发漏报（如同一帧内大段替换）时保底
-			const timer = setInterval(scan, 1500)
-			return { mo, timer }
+			return { mo }
 		}
 		// 客户端侧多模态参数规范化（空值回退默认，与 host normalizeVlm 一致）
 		function normalizeVlmClient(raw) {

@@ -111,13 +111,12 @@
 			}
 			bridge.conversation = ctx.get('conversation')
 			// 劫持 dsh 原生📎：让上传入口位于与 dsh 本体一致的位置（hero/composer 两模式同一按钮），
-			// 点击改走本插件文件选择器；MutationObserver + 定时重扫随 ctx.effect 生命周期清理
+			// 点击改走本插件文件选择器；MutationObserver 随 ctx.effect 生命周期清理
 			ctx.effect(() => {
 				const h = installNativeAttachHijack()
 				return () => {
 					if (h !== null && h !== void 0) {
 						try { h.mo.disconnect() } catch (err) { /* 忽略 */ }
-						try { clearInterval(h.timer) } catch (err) { /* 忽略 */ }
 					}
 				}
 			}, 'dsh-file-attachment: native attach hijack')
@@ -136,7 +135,8 @@
 				return () => {
 					if (h !== null && h !== void 0) {
 						try { h.observer.disconnect() } catch (err) { /* 忽略 */ }
-						try { clearInterval(h.timer) } catch (err) { /* 忽略 */ }
+						// timer 是「到期唤醒」而非轮询：可能为 null（无上传态时不排）
+						try { if (h.timer !== null && h.timer !== void 0) clearTimeout(h.timer) } catch (err) { /* 忽略 */ }
 					}
 					attachedListeners.delete(syncSendButton)
 					// 卸载时还原可能还处于上传态的按钮，别把转圈留在界面上

@@ -363,12 +363,48 @@
 			const fromDirs = []
 			let dirs = 0
 			let truncated = false
+			// **不再用 items[i] 配 files[i]。**
+			//
+			// 原来的按下标配对假设两个列表等长且顺序一致，但 DataTransferItemList
+			// 里可能混入非文件项（例如粘贴时还有 text/plain），于是下标错位，
+			// webkitGetAsEntry() 拿到别的项或 null → 目录被当成普通文件。
+			// 现场：Ctrl+C 复制三个文件夹粘贴，其中两个成了 0 字节孤儿文件。
+			//
+			// 改为：先把 items 里所有**可枚举的目录项**按 name 建索引，
+			// 再按文件名去匹配。匹配不到就还按位置兜底（保持旧行为不倒退）。
+			const dirEntriesByName = new Map()
+			const itemFiles = []
+			if (items !== null && items !== undefined) {
+				for (let k = 0; k < items.length; k++) {
+					const it = items[k]
+					if (!it || typeof it.webkitGetAsEntry !== 'function') continue
+					let en = null
+					try { en = it.webkitGetAsEntry() } catch (err) { en = null }
+					if (en === null || en === undefined) continue
+					if (typeof it.kind === 'string' && it.kind !== 'file') continue
+					if (en.isDirectory) {
+						// 同名目录只记第一个（剪贴板不会同时给两个同名同层目录）
+						if (!dirEntriesByName.has(en.name)) dirEntriesByName.set(en.name, en)
+					} else {
+						itemFiles.push(it)
+					}
+				}
+			}
+			const usedEntryNames = new Set()
 			for (let i = 0; i < files.length; i++) {
 				const file = files[i]
-				const item = items ? items[i] : null
+				// 1) 优先按名字匹配目录项
 				let entry = null
-				if (item && typeof item.webkitGetAsEntry === 'function') {
-					try { entry = item.webkitGetAsEntry() } catch (err) { entry = null }
+				const byName = dirEntriesByName.get(file.name)
+				if (byName !== undefined && !usedEntryNames.has(byName.name)) {
+					entry = byName
+					usedEntryNames.add(byName.name)
+				} else {
+					// 2) 兜底：退回按下标配对（旧行为，保证不倒退）
+					const item = items ? items[i] : null
+					if (item && typeof item.webkitGetAsEntry === 'function') {
+						try { entry = item.webkitGetAsEntry() } catch (err) { entry = null }
+					}
 				}
 				if (entry !== null && entry !== void 0 && entry.isDirectory) {
 					dirs += 1
@@ -384,7 +420,7 @@
 					}
 					continue
 				}
-				plain.push({ file, item })
+				plain.push({ file, item: items ? items[i] : null })
 			}
 			return { files: plain, fromDirs, dirs, truncated }
 		}
@@ -463,6 +499,18 @@
 				announce(`输入框不可用 [mounted:${bridge.mounted} shell:${shell === null ? 'null' : 'ok'} addImg:${typeof bridge.addImages}]`)
 				return
 			}
+			// **上传前主动问一次宿主：这些路径里哪些其实是目录。**
+			//
+			// 不能等"以后某次 /stat 顺带告诉我"——那可能永远等不到，
+			// 于是目录还是会被当文件上传（0 字节孤儿 + .dfa-pending）。
+			// /stat 是批量接口（一次 500 条），探测成本可忽略。
+			try {
+				const probe = []
+				for (const it of (Array.isArray(docs) ? docs : [])) {
+					if (typeof it.localPath === 'string' && it.localPath !== '') probe.push(it.localPath)
+				}
+				if (probe.length > 0) await probeDirs(probe)
+			} catch (err) { /* 探测失败不阻塞上传，按原逻辑走 */ }
 			const snap0 = readShellSnapshot(shell)
 			const phase = snap0 ? snap0.phase : 'plain'
 			if (phase !== 'plain' && phase !== 'command' && phase !== 'claimed') {
@@ -499,11 +547,25 @@
 			
 			// 阶段 A：先算好每项要不要占位、叫什么名，然后并行 reserve。
 			const plans = []
+			let skippedDirs = 0
 			for (let i = 0; i < pending.length; i++) {
 				const it = pending[i]
 				const isImg = it.isImage === true
 				const name = it.name
 				const baseName = isImg ? name : relBaseName(name)
+				// 拦掉"把文件夹当文件"的情形。
+				//
+				// 现场（2026-12-06 15:54）：Ctrl+C 复制三个文件夹再粘贴，
+				// 其中两个被当成文件上传 → 建出 0 字节占位 + .dfa-pending 标记
+				// → 内容永远写不进来 → 留下孤儿文件。
+				//
+				// 判定依据是**宿主已经 stat 过的事实**（knownDirs），
+				// 不是靠扩展名或名字猜。宿主没确认过时放行（宁可放过也不误拦）。
+				const probePath = typeof it.localPath === 'string' && it.localPath !== '' ? it.localPath : ''
+				if (probePath !== '' && isKnownDir(probePath)) {
+					skippedDirs += 1
+					continue
+				}
 				const useZeroCopy = attachMode === 'zero-copy' && typeof it.localPath === 'string' && it.localPath !== ''
 				// 去重（仅文档、仅零拷贝可直接判定）：原路径已在卡片里 → 跳过。
 				if (!isImg && useZeroCopy && findAttachedByPath(it.localPath, bridge.sessionId) !== null) {
@@ -512,6 +574,8 @@
 				}
 				plans.push({ it, isImg, name, baseName, useZeroCopy, savedPath: useZeroCopy ? it.localPath : null, error: null })
 			}
+			// 被拦下的目录要说一声，避免用户以为文件丢了
+			if (skippedDirs > 0) announce('已跳过 ' + skippedDirs + ' 个文件夹（暂不支持整夹上传）')
 			// 并行 reserve：只对需要占位的项发请求。
 			const reserveJobs = []
 			for (const plan of plans) {

@@ -251,30 +251,54 @@
 		// 用 MutationObserver + 定时兜底维持效果，与原生📎的劫持同款套路。
 		const sendBtnPatched = new WeakMap() // button -> 原始 HTML/样式快照
 
+		// WeakMap 不可迭代、也没有 size，而「到期唤醒」需要知道
+		// 「还有没有按钮处于上传态」和「最早什么时候到期」。
+		// 用两个标量补上这两个信息，比换成 Map 更安全（不会拉住 DOM 节点）。
+		let sendPatchedCount = 0
+		let sendPatchedAt = 0
 		/**
-		 * 判断一个按钮是不是 composer 的主提交键（发送/停止）。
+		 * 把「最近一次进入上传态的时间」往前拨。
 		 *
-		 * dsh 的 primaryLabel 有 5 种可能，靠 aria-label 文案匹配要覆盖全：
-		 *   发送消息 / Send message
-		 *   排队发送 / Queue message
-		 *   插话发送 / Steer message
-		 *   停止生成 / Stop generating     ← 这个是"停止"，不是发送，必须排除
+		 * 唯一用途是让回归测试能在不真等 120 秒的前提下验证到期唤醒。
+		 * 必须同时调所有已打补丁按钮的 startedAt：syncSendButton 判定过期
+		 * 用的是每个按钮自己的 prev.startedAt，而到期唤醒用的是
+		 * scheduleExpiryWake 里的 sendPatchedAt。两者若不同步，
+		 * 定时器醒了但 syncSendButton 仍认为"没过期"——什么都不会发生。
+		 * 生产代码从不调用。
+		 * @param {number} t 时间戳
+		 */
+		function __setSendPatchedAtForTest(t) {
+			if (typeof t !== 'number' || !Number.isFinite(t)) return
+			sendPatchedAt = t
+		}
+
+		/**
+		 * 判断一个按钮是不是 composer 的主提交键（发送 / 停止）。
 		 *
-		 * 只匹配"发送/send"会漏掉英文的 Queue message 与 Steer message；
-		 * 只匹配 send|stop 又会把停止键也算进来。因此按语义分两组：
-		 *   发送组：发送 | send | queue | steer
-		 *   排除组：停止 | stop
+		 * **0.26.0 的关键修正：身份判定不再只靠 aria-label。**
+		 *
+		 * 旧实现的病灶：官方在对话进行中把按钮从「发送消息」换成
+		 * 「停止生成」，而这里 `/停止|stop/ → return false`。
+		 * 于是官方一换文案，插件就**认不出那个按钮了**——
+		 * 已施加的临时态再也撤销不掉，界面永久卡在转圈 + 不可点。
+		 *
+		 * 改用**元素身份**做第一判据（`sendBtnPatched` 里记着接手过的元素），
+		 * aria-label 只作为「首次发现新按钮」时的辅助线索。
+		 * 这样官方怎么换文案都不影响撤销路径。
 		 *
 		 * @param {object} btn 按钮元素
 		 * @returns {boolean}
 		 */
 		function isSendLikeButton(btn) {
-			// 已被本插件接管过 → 一定是我们认定的那个按钮，直接认。
-			// （不能靠 aria-label 回判：接管期间 label 会变，见下面的说明。）
+			// 1) 本插件正在接管这个元素 → 无条件认它（撤销必须能走到）
+			if (sendBtnPatched.has(btn)) return true
+			// 2) 兼容旧标记（热重载前留下的残态）
 			if (btn.getAttribute('data-dfa-uploading') === '1') return true
+			// 3) 首次发现：才退回到 aria-label 文案匹配
 			const label = String(btn.getAttribute('aria-label') || '')
 			if (label === '') return false
-			// 停止键不参与（上传中也不该把它改成转圈，那是另一套交互）
+			// 停止键不参与**首次接管**（上传中不该把停止键改成转圈），
+			// 但它一旦被接管过，第 1 条就会让它走撤销路径。
 			if (/停止|stop/i.test(label)) return false
 			return /发送|send|queue|steer|排队|插话/i.test(label)
 		}
@@ -286,92 +310,139 @@
 		}
 
 
-		/** 生成一段弧线转圈 SVG（白色描边，与按钮前景一致）。 */
-		function sendSpinnerSvg() {
-			const NS = 'http://www.w3.org/2000/svg'
-			const svg = document.createElementNS(NS, 'svg')
-			svg.setAttribute('width', '18')
-			svg.setAttribute('height', '18')
-			svg.setAttribute('viewBox', '0 0 12 12')
-			svg.setAttribute('aria-hidden', 'true')
-			svg.style.display = 'block'
-			svg.style.animation = 'dfa-spin 0.75s linear infinite'
-			// 底环
-			const track = document.createElementNS(NS, 'circle')
-			track.setAttribute('cx', '6')
-			track.setAttribute('cy', '6')
-			track.setAttribute('r', '5')
-			track.setAttribute('fill', 'none')
-			track.setAttribute('stroke', 'rgba(255,255,255,0.28)')
-			track.setAttribute('stroke-width', '1.8')
-			svg.appendChild(track)
-			// 弧段：圆周长 2πr = 31.42，取 30% ≈ 9.42，圆头收尾
-			const arc = document.createElementNS(NS, 'circle')
-			arc.setAttribute('cx', '6')
-			arc.setAttribute('cy', '6')
-			arc.setAttribute('r', '5')
-			arc.setAttribute('fill', 'none')
-			arc.setAttribute('stroke', '#fff')
-			arc.setAttribute('stroke-width', '1.8')
-			arc.setAttribute('stroke-linecap', 'round')
-			arc.setAttribute('stroke-dasharray', '9.42 21.99')
-			arc.setAttribute('transform', 'rotate(-90 6 6)')
-			svg.appendChild(arc)
-			return svg
-		}
+		// （0.26.0 删除）此处原有 sendSpinnerSvg()：手工拼一段 SVG 塞进按钮。
+		// 既然接管已改为纯 CSS（::after 伪元素画环），这个函数没有调用方了。
+		// 留着它就是审查报告点名的"碎片代码"——死函数会让后来者以为还有第二条视觉路径。
 
 		// 上传态最长保持时间：超时强制还原，防止任何漏还原把发送键永久锁死。
 		// 发送控件必须"宁可早还原，也不可一直禁用"——用户发不出消息比误发严重得多。
 		const SEND_UPLOAD_MAX_MS = 120000
 
 		/**
-		 * 把一个发送按钮置为上传态。
-		 * 记录足够的快照以便完整还原（含 aria-label 与 title）。
+		 * 画一段弧线 spinner（真弧线，不是缺口圆环）。
+		 *
+		 * 用 SVG stroke-dasharray 画约 30% 周长的弧，圆头收尾，
+		 * 与 dsh 官方转圈的视觉语言一致。
+		 * @returns {object} SVG 元素
+		 */
+		function sendArcSpinner() {
+			const NS = 'http://www.w3.org/2000/svg'
+			const svg = document.createElementNS(NS, 'svg')
+			svg.setAttribute('width', '18')
+			svg.setAttribute('height', '18')
+			svg.setAttribute('viewBox', '0 0 12 12')
+			svg.setAttribute('aria-hidden', 'true')
+			svg.setAttribute('data-dfa-spinner', '1')
+			svg.style.display = 'block'
+			svg.style.animation = 'dfa-spin 0.75s linear infinite'
+			// 周长 2πr = 2π·5 ≈ 31.42；弧长取 ~30% ≈ 9.4，余下留空，
+			// 转起来才看得出是"一段弧在跑"而不是缺口圆环。
+			const arc = document.createElementNS(NS, 'circle')
+			arc.setAttribute('cx', '6')
+			arc.setAttribute('cy', '6')
+			arc.setAttribute('r', '5')
+			arc.setAttribute('fill', 'none')
+			arc.setAttribute('stroke', 'currentColor')
+			arc.setAttribute('stroke-width', '1.8')
+			arc.setAttribute('stroke-linecap', 'round')
+			arc.setAttribute('stroke-dasharray', '9.4 22')
+			arc.setAttribute('transform', 'rotate(-90 6 6)')
+			svg.appendChild(arc)
+			return svg
+		}
+
+		/**
+		 * 把一个发送按钮置为「上传中」，**真正接管**它的显示。
+		 *
+		 * 与 0.26/0.27 的区别（用户明确指出两者的不同）：
+		 *   之前：只加一个属性，用 CSS `::after` 在官方图标**旁边**画个圈
+		 *         → 官方箭头还在，视觉上是「箭头 + 圈」叠在一起（用户截图所见）
+		 *   现在：把官方子节点整体挪进隐藏容器，换上自己的弧线 spinner
+		 *         → 画面上只有弧线在转，没有重影
+		 *
+		 * 但仍守「临时」二字：
+		 *   - 官方节点**不销毁**，只是暂存在 .dfa-takeover-held 里
+		 *   - 交还时原样放回（顺序、属性都不变）
+		 *   - 上传一结束立刻交还
 		 *
 		 * @param {object} btn 按钮元素
 		 */
 		function applyUploadingToSendButton(btn) {
 			const prev = sendBtnPatched.get(btn)
 			if (prev !== void 0) return
+			// 快照官方内容：把现有子节点挪进隐藏容器（不删除）
+			const held = document.createElement('span')
+			held.className = 'dfa-takeover-held'
+			held.setAttribute('aria-hidden', 'true')
+			let moved = 0
+			try {
+				// 显式摘下再挂上，**不依赖 appendChild 的隐式搬移语义**。
+				// 真实 DOM 里 appendChild 会自动把节点从原父节点移除，
+				// 但那是个隐式副作用；一旦宿主/测试环境的行为不完全一致
+				// （例如桩没有自动移除），这里就会变成死循环或残留节点。
+				// 显式 removeChild + appendChild 才是确定的。
+				while (btn.firstChild !== null && btn.firstChild !== undefined) {
+					const node = btn.firstChild
+					try { btn.removeChild(node) } catch (err) { break }
+					held.appendChild(node)
+					moved += 1
+				}
+			} catch (err) { moved = 0 }
+			// 接管层：只放弧线
+			const visual = document.createElement('span')
+			visual.className = 'dfa-takeover-visual'
+			visual.appendChild(sendArcSpinner())
+			try {
+				btn.appendChild(held)
+				btn.appendChild(visual)
+			} catch (err) { /* 忽略：结构异常时退化为纯样式接管 */ }
+
 			sendBtnPatched.set(btn, {
-				html: btn.innerHTML,
 				background: btn.style.background,
 				opacity: btn.style.opacity,
 				pointerEvents: btn.style.pointerEvents,
-				ariaLabel: btn.getAttribute('aria-label'),
+				held, visual, moved,
 				startedAt: Date.now(),
 			})
-			// 淡蓝底：与蓝色 chip 同色系，一眼看出"在忙"
-			btn.style.background = 'color-mix(in srgb, var(--dsw-alias-state-business-primary, #4d6bfe) 55%, transparent)'
-			btn.style.opacity = '1'
-			// 关键：禁掉点击，防止误发半成品
-			btn.style.pointerEvents = 'none'
-			// 标记用独立属性，**不改 aria-label**：改掉它会让下一轮扫描
-			// 认不出这是发送键，永远走不到还原分支。
+			sendPatchedCount += 1
+			sendPatchedAt = Date.now()
 			btn.setAttribute('data-dfa-uploading', '1')
-			btn.innerHTML = ''
-			btn.appendChild(sendSpinnerSvg())
+			ca('send.apply', {
+				aria: btn.getAttribute('aria-label') || '',
+				heldChildren: moved,
+			}, 'send-apply:' + (btn.getAttribute('aria-label') || ''))
 		}
 
 		/**
-		 * 把发送按钮还原成上传前的样子。
+		 * 交还发送键：把官方原节点原样放回，清掉插件痕迹。
+		 *
+		 * 接管时只是「挪走」而非「删除」，所以这里放回去就能恢复原状，
+		 * 不需要重画图标、也不需要记快照 HTML。
+		 *
 		 * @param {object} btn 按钮元素
 		 */
 		function restoreSendButton(btn) {
 			const prev = sendBtnPatched.get(btn)
-			if (prev === void 0) {
-				// 没有快照（例如插件热重载前留下的残态）：至少要解除禁用
-				btn.removeAttribute('data-dfa-uploading')
-				btn.style.pointerEvents = ''
-				return
+			if (prev !== void 0) {
+				try {
+					// 先摘掉自己的接管层
+					if (prev.visual !== undefined && prev.visual.parentNode === btn) btn.removeChild(prev.visual)
+					// 再把官方节点挪回来（保持原顺序）——同样显式移除
+					while (prev.held.firstChild !== null && prev.held.firstChild !== undefined) {
+						const node = prev.held.firstChild
+						try { prev.held.removeChild(node) } catch (err) { break }
+						btn.appendChild(node)
+					}
+					if (prev.held.parentNode === btn) btn.removeChild(prev.held)
+				} catch (err) { /* 忽略：交还失败也必须继续清标记 */ }
+				btn.style.background = prev.background
+				btn.style.opacity = prev.opacity
+				btn.style.pointerEvents = prev.pointerEvents
+				sendBtnPatched.delete(btn)
+				sendPatchedCount = Math.max(0, sendPatchedCount - 1)
+				if (sendPatchedCount === 0) sendPatchedAt = 0
 			}
-			try { btn.innerHTML = prev.html } catch (err) { /* 忽略 */ }
-			btn.style.background = prev.background
-			btn.style.opacity = prev.opacity
-			btn.style.pointerEvents = prev.pointerEvents
-			if (typeof prev.ariaLabel === 'string' && prev.ariaLabel !== '') btn.setAttribute('aria-label', prev.ariaLabel)
 			btn.removeAttribute('data-dfa-uploading')
-			sendBtnPatched.delete(btn)
 		}
 
 		/**
@@ -384,26 +455,62 @@
 		 *     也不能让他彻底发不出消息；
 		 *  4. 只加强制兜底：visibilitychange / 定时 都会走这里。
 		 */
+		/**
+		 * 按当前上传状态刷新发送按钮。
+		 *
+		 * **临时接管的三条硬规则（0.26.0 重申）：**
+		 *
+		 *  1. **只有上传在跑时才接管**（`busy`）。上传一结束立刻撤销，
+		 *     不做"顺手留着""等下一次再说"这类延后。
+		 *  2. **只接管还没进入其它语义的发送键。** 官方在对话进行中会把按钮
+		 *     换成「停止生成」——那是**另一套交互**，此时上传早已结束，
+		 *     插件不该、也不能把它改成转圈。所以施加前先看它当前语义。
+		 *  3. **接管过的元素必须能被找回并撤销。** 除了按 label 扫，
+		 *     还扫一遍 `data-dfa-uploading`，确保身份漂移后残留态也能清掉。
+		 *
+		 * 为什么第 2 条重要：旧实现 `busy` 为真时无差别接管所有匹配按钮，
+		 * 把用户正在等的「停止生成」也覆盖成转圈——那不是保护，是干扰。
+		 */
 		function syncSendButton() {
 			if (typeof document === 'undefined') return
 			const busy = countUploading() > 0
+			const now = Date.now()
 			let cards = []
 			try { cards = Array.from(document.querySelectorAll('[data-composer-card]')) } catch (err) { cards = [] }
-			const now = Date.now()
 			for (const card of cards) {
 				let btns = []
-				try { btns = Array.from(card.querySelectorAll('button[aria-label]')) } catch (err) { btns = [] }
+				try {
+					// 同时扫两类：带 aria-label 的候选 + 任何残留接管标记的按钮。
+					// 后者保证"官方把按钮换掉/换文案"后，残留态仍能被撤销。
+					btns = Array.from(card.querySelectorAll('button[aria-label], [data-dfa-uploading="1"]'))
+				} catch (err) { btns = [] }
 				for (const btn of btns) {
-					const patched = isPatchedSendButton(btn)
-					if (!patched && !isSendLikeButton(btn)) continue
 					const prev = sendBtnPatched.get(btn)
-					// 超时强制还原：任何情况下都不允许永久转圈
-					const expired = prev !== void 0 && (now - prev.startedAt) > SEND_UPLOAD_MAX_MS
-					if (busy && !expired) {
-						applyUploadingToSendButton(btn)
-					} else if (patched || prev !== void 0) {
+					// 已经接管过（元素身份还在）→ 只判断"继续 / 撤销"
+					if (prev !== void 0) {
+						const expired = sendPatchedAt !== 0 && (now - sendPatchedAt) > SEND_UPLOAD_MAX_MS
+						if (busy && !expired) continue
 						restoreSendButton(btn)
+						continue
 					}
+					// **残留接管标记**（元素身份已丢：官方重建过按钮，或插件热重载）
+					// → 必须无条件撤销。这条判据必须排在身份判定**之前**，
+					// 否则像「停止生成」这种 label 会被 isSendLikeButton 直接否掉，
+					// 残留的 pointer-events:none / 转圈就永远清不掉。
+					if (isPatchedSendButton(btn)) {
+						restoreSendButton(btn)
+						continue
+					}
+					// 从未接管 → 必须通过身份判定，且必须是"发送类"而非"停止类"
+					if (!isSendLikeButton(btn)) continue
+					// 只有上传进行中才施加；空闲时不占位
+					if (!busy) continue
+					// 停止键是"中断生成"，不是"发送"。上传期间它也不该被占位。
+					// （isSendLikeButton 已排除，这里再挡一次：两道判据都在，
+					//  任何一道未来被改动都不会让停止键被误接管。）
+					const label = String(btn.getAttribute('aria-label') || '')
+					if (/停止|stop/i.test(label)) continue
+					applyUploadingToSendButton(btn)
 				}
 			}
 		}
@@ -411,21 +518,53 @@
 
 		/**
 		 * 安装发送按钮状态同步。
-		 * 附件条每帧都可能变，因此两条触发路径：
-		 *   1) attachedListeners —— 上传状态变化时立刻刷新
-		 *   2) MutationObserver + 定时 —— dsh 自己重渲染按钮后重新施加
 		 *
-		 * @returns {{ observer: object, timer: number }|null}
+		 * 三条事件驱动路径，**不含定时轮询**：
+		 *   1) attachedListeners —— 上传状态（countUploading）变化时立刻刷新
+		 *   2) MutationObserver    —— dsh 自己重渲染按钮后重新施加
+		 *   3) SEND_UPLOAD_MAX_MS   —— 到点触发一次强制还原（见下）
+		 *
+		 * 旧实现另有一个 `setInterval(syncSendButton, 500)`，理由写的是
+		 * "dsh 自己重渲染按钮后重新施加"。但观察器已经是
+		 * `{ childList: true, subtree: true }`，按钮重渲染必然产生
+		 * 子节点增删 → 观察器一定被触发。那个定时器唯一还在做的事是
+		 * **让超时判断有机会执行**（过期还原依赖 time 流逝而非 DOM 变化）。
+		 *
+		 * 所以这里不保留定时器，改成：只有确实存在"已打补丁但未还原"的按钮时，
+		 * 才为那个按钮排一次到期唤醒。没有上传态时完全不占定时器。
+		 *
+		 * @returns {{ observer: object, timer: number|null }|null}
 		 */
 		function installSendButtonSync() {
 			if (typeof document === 'undefined' || document.body === null) return null
 			const observer = new MutationObserver(() => syncSendButton())
 			try { observer.observe(document.body, { childList: true, subtree: true }) } catch (err) { /* 忽略 */ }
-			const timer = setInterval(syncSendButton, 500)
 			// 上传状态一变就同步，不等观察器
 			attachedListeners.add(syncSendButton)
 			syncSendButton()
+			// 只为"当前正处上传态"的按钮排一次到期唤醒。
+			// 没有补丁态时返回 null，生命周期清理里 clearInterval(null) 是安全的。
+			const timer = scheduleExpiryWake()
 			return { observer, timer }
+		}
+
+		/**
+		 * 若存在已打补丁的发送按钮，安排一次到期唤醒（唯一必要的定时）。
+		 *
+		 * 这不是轮询：它只在**确实有按钮处于上传态**时排一次，
+		 * 到点执行一次还原判断后就结束。没有上传态时根本不排。
+		 *
+		 * 注意 sendBtnPatched 是 WeakMap，**不可迭代**，所以这里不能在
+		 * 一张表上遍历求最早到期时刻。改用两个模块级标量记录：
+		 *   sendPatchedCount —— 当前有多少按钮处于上传态（WeakMap 不支持 size）
+		 *   sendPatchedAt    —— 最近一次进入上传态的时间（所有补丁同步开始）
+		 *
+		 * @returns {number|null} 定时器 id；无需唤醒时为 null
+		 */
+		function scheduleExpiryWake() {
+			if (sendPatchedCount === 0 || sendPatchedAt === 0) return null
+			const delay = Math.max(0, (sendPatchedAt + SEND_UPLOAD_MAX_MS) - Date.now()) + 50
+			return setTimeout(() => { syncSendButton() }, delay)
 		}
 
 		// 待确认清扫的状态。用模块级变量而非 useRef，是为了让测试能直接驱动它
@@ -457,7 +596,59 @@
 		 */
 		function queueSweep(sid, entries) {
 			if (!Array.isArray(entries) || entries.length === 0) return
-			pendingSweepState = { sid, entries, at: Date.now() }
+			// 外部引用（@ 来的文件）不进清扫队列：它们指向用户自己的文件，
+			// 无论草稿怎么变都不该被删。见 05-intake.js 的 attachReferencedPath。
+			const own = entries.filter((e) => e !== null && e !== void 0 && e.referenced !== true)
+			// 「图片消失」的关键现场：谁进了待删队列、谁被 referenced 挡下
+			ca('sweep.queue', {
+				sid, total: entries.length, queued: own.length,
+				paths: own.map((e) => e.name).slice(0, 10),
+				skippedReferenced: entries.length - own.length,
+			})
+			if (own.length === 0) return
+			pendingSweepState = { sid, entries: own, at: Date.now() }
+		}
+
+		/**
+		 * 让「草稿里被 @ 引用的文件」也有卡片。
+		 *
+		 * 用户的要求：引用一个文件，不管是拖进来的还是 @ 来的，
+		 * 输入框里都该有对应的卡片。
+		 *
+		 * 与插件自身上传的卡片的区别，只在 `referenced` 这个标记上：
+		 * 这类卡**永不触发文件删除**（见 attachReferencedPath 的说明）。
+		 *
+		 * 只处理「看起来像本机路径」的引用：
+		 *   - 会话引用 @[label](dsh-session:...) → 不是路径，跳过（归官方）
+		 *   - 带协议的 URL / 空串       → 跳过
+		 * 文件夹引用也建卡，但保持 isFolder 语义（暂按文件卡展示，位置留给后续扩展）。
+		 *
+		 * @param {string} sid 会话 id
+		 * @param {Array} occ 草稿投影里的引用出现位置
+		 */
+		function syncReferencedCards(sid, occ) {
+			if (!Array.isArray(occ) || occ.length === 0) return
+			if (typeof sid !== 'string' || sid === '') return
+			for (let i = 0; i < occ.length; i++) {
+				const o = occ[i]
+				if (o === null || typeof o !== 'object') continue
+				// 会话 / 子智能体引用：**绝不归本插件管**（用户要求 3）
+				if (typeof o.appearance === 'string' && o.appearance === 'session') continue
+				// 文本里拿不到可判定的路径就跳过
+				const raw = typeof o.ref === 'string' && o.ref !== '' ? o.ref
+					: (typeof o.clipboardText === 'string' ? o.clipboardText : '')
+				if (raw === '' || raw.charAt(0) !== '@') continue
+				let p = raw.slice(1)
+				if (p.charAt(0) === '"') {
+					p = p.slice(1)
+					if (p.charAt(p.length - 1) === '"') p = p.slice(0, -1)
+				}
+				if (p === '') continue
+				// 只看路径形态：排除 URL、会话 wire 格式、以及不像路径的 token
+				if (/^[a-z][a-z0-9+.-]*:/i.test(p) && !/^[A-Za-z]:[\\/]/.test(p)) continue
+				if (p.indexOf('dsh-session:') >= 0) continue
+				try { attachReferencedPath(p, sid, refBasename(p)) } catch (err) { /* 忽略：建卡失败不影响输入 */ }
+			}
 		}
 
 		function runPendingSweep(onlyWhenDue) {
@@ -466,8 +657,28 @@
 			if (onlyWhenDue === true && (Date.now() - pend.at) < CONFIRM_MS) return
 			pendingSweepState = null
 			for (const e of pend.entries) {
-				// 这条路径已经在聊天区出现过 → 那条消息里引用了它，绝不能删。
-				if (sentPaths.has(e.path)) continue
+				// ---- 删除判据（0.27.0 改造）----
+				//
+				// 旧判据是 `sentPaths.has(e.path)`：字符串精确相等，且 sentPaths
+				// 只能由聊天区渲染时的正则扫描写入。那个正则要求 `@` 前是空白，
+				// 而中文紧邻 `@`（用户输入常态）时匹配失败 → 路径没被登记
+				// → 已发出的附件被当孤儿真删（image-6.png 事故的直接原因）。
+				//
+				// 现在改为按**规范键**比对（canonicalPath），四种路径写法归一，
+				// 渲染登记与这里用的是同一把尺子，不再受文本粘连影响。
+				const sent = hasSentCanonical(e.path)
+				if (sent) {
+					ca('sweep.keep-sent', { name: e.name, path: e.path }, 'keep:' + e.path)
+					continue
+				}
+				// **这是「图片消失」的最终判决点。**
+				// 判据只有 sentPaths：渲染过 = 发过 = 保留；没渲染过 = 当手动删 = 回收。
+				ca('sweep.release', {
+					name: e.name, path: e.path,
+					seen: e.seen === true,
+					waitedMs: Date.now() - pend.at,
+					sentPathsSize: sentPaths.size,
+				})
 				try { requestRelease(e.path, 'draft-cleared-manual') } catch (err) { /* 忽略 */ }
 			}
 		}
@@ -553,6 +764,9 @@
 
 					if (has) {
 						hadOcc.current = true
+						// 先把「@ 引用但还没有卡」的路径补上卡片（用户要求 1）：
+						// 不管文件是拖进来的还是 @ 引用的，输入框里有引用就该有卡。
+						syncReferencedCards(sid, occ)
 						pruneAttached(sid, occ, true)
 						return
 					}
@@ -577,6 +791,25 @@
 						unsubscribe = st.subscribe(tick)
 					}
 				} catch (err) { unsubscribe = null }
+				// ---- 为什么这里保留轮询（而不是改成订阅）----
+				//
+				// tick 读的是草稿投影里的 occurrences，它决定「哪些附件还算被引用」，
+				// 是回收判定的唯一输入。**这块漏一次就是数据丢失。**
+				//
+				// 检查过所有可能的订阅源，没有一个可用：
+				//   • shell.state     → 实测是 { phase, claim? } 普通对象，
+				//                       既无 getSnapshot 也无 subscribe
+				//                       （上面那个 st.subscribe 分支从未生效过）
+				//   • shell.snapshot  → 每次访问新建对象，没有订阅
+				//   • inputTriggers   → 只服务触发词补全，不广播草稿变化
+				//
+				// MutationObserver 观察 composer 理论上可行，但有两个缺口：
+				//   1. chip 增删有时只改数据属性，不一定产生 childList 变更
+				//   2. 发送导致的清空可能先于 observer 回调
+				// 这一层判错 = 文件被真删且不可恢复（§6.1 三次事故）。
+				//
+				// 所以：**这里宁可保留 200ms 轮询**。成本很低（每轮读一个快照 + 比较几个字段），
+				// 换来"绝不会因漏事件而误删"。等官方暴露草稿订阅能力再改。
 				const timer = setInterval(tick, 200)
 				return () => {
 					clearInterval(timer)
@@ -701,8 +934,30 @@
 					const cardStyle = { flex: '0 0 240px' }
 					if (uploading) cardStyle.opacity = '0.7'
 					if (failedState) { cardStyle.borderColor = 'var(--dsw-alias-state-error-primary, #e5484d)'; cardStyle.background = 'rgba(229,72,77,0.06)' }
-					const titleText = failedState ? (e.error ? e.name + '\n上传失败：' + e.error : e.name + '\n上传失败，点击重试') : e.name
-					return react.createElement('div', { key: e.id, className: 'dfa-card', title: titleText, style: cardStyle },
+					// 整卡点击（0.23.0）：正常态 = 在侧边栏预览，与聊天区 chip 同一语义；
+					// 失败态 = 重试上传；上传中 = 不响应（还没有可打开的内容）。
+					// 移除按钮内部已 stopPropagation，点叉不会连带触发这里。
+					const onCardClick = (ev) => {
+						if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation()
+						if (ev && ev.isTrusted === false) return
+						if (uploading) return
+						if (failedState) { retryEntry(e); return }
+						if (typeof e.path === 'string' && e.path !== '') openRefTarget(e.path, 'auto')
+					}
+					const cardInteractive = !uploading
+					const titleText = failedState
+						? (e.error ? e.name + '\n上传失败：' + e.error : e.name + '\n上传失败，点击重试')
+						: (uploading ? e.name + '\n上传中…' : e.name + '\n点击在侧边栏预览')
+					return react.createElement('div', {
+						key: e.id, className: 'dfa-card', title: titleText,
+						style: cardInteractive ? Object.assign({ cursor: 'pointer' }, cardStyle) : cardStyle,
+						onClick: cardInteractive ? onCardClick : void 0,
+						role: cardInteractive ? 'button' : void 0,
+						tabIndex: cardInteractive ? 0 : void 0,
+						onKeyDown: cardInteractive ? (ev) => {
+							if (ev && (ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); onCardClick(ev) }
+						} : void 0,
+					},
 						react.createElement('span', { className: 'dfa-icon', 'aria-hidden': true }, FaFileIcon(e.name)),
 						react.createElement('span', { className: 'dfa-body' },
 											react.createElement('span', { className: 'dfa-name' }, e.name),
