@@ -1,7 +1,7 @@
 {
   "name": "dsh-file-attachment-local-fixed",
   "version": "0.29.5",
-  "description": "文件附件（本地修复版）：拖拽/粘贴/上传文件（支持多文件）；图片与文档统一落盘到 .dsh-file-attachment 并以 @绝对路径 引用发送（文本模型可正常使用）；输入框附件条与聊天区附件卡复刻 @deepseek-ai/dsh-client-ui-attachment 官方样式（64px 缩略图 / 240×64 文件卡 / 28px 类型图标 / 悬停移除按钮）；非多模态模型下图片自动调用可配置 VLM 识别生成中文描述回填草稿；文档/代码/配置文件可上传类型可在设置页配置；支持 PC 与移动端浏览器。修复：移除单个附件卡时按 Lexical chip 的 detect span 精确删除引用，不再用 setDraft 重写整篇草稿，因此其余 @引用 chip 保持有效。另含前版两项上游缺陷修复（settings.register 缺失导致的启动报错、webServer 路由不随 fiber 释放导致的「duplicate prefix route」启用失败）。",
+  "description": "DeepSeek Harness 文件附件插件：拖拽/粘贴/上传任意多文件（不限扩展名），图片与文档落盘到 .dsh-file-attachment 并以 @绝对路径 引用；附件条与文件卡复刻官方样式，缩略图/图标主题/失效标记/孤儿回收；桌面端支持零拷贝引用原路径；非多模态模型下图片可走可配置 VLM 识图回填中文描述；支持 PC 与移动端浏览器。含上游 settings.register 缺失启动报错、webServer 路由不随 fiber 释放导致重复路由启用失败两项缺陷修复，以及子系统独立降级加固。",
   "keywords": [
     "dsh",
     "dsh-plugin",
