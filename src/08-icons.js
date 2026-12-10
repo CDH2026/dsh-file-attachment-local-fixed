@@ -36,7 +36,7 @@
 				{
 					id: entry.id,
 					name: entry.name,
-					variants: (entry.variants || ['default']).map(v => ({ id: v, name: VARIANT_LABELS[v] || v })),
+					variants: (entry.variants || ['default']).map(v => ({ id: v, name: variantLabel(v) })),
 				},
 			)
 			// 只有"当前生效"的组合才进缓存；预览用的临时 provider 不污染缓存。
@@ -647,7 +647,17 @@
 				// 只看路径形态：排除 URL、会话 wire 格式、以及不像路径的 token
 				if (/^[a-z][a-z0-9+.-]*:/i.test(p) && !/^[A-Za-z]:[\\/]/.test(p)) continue
 				if (p.indexOf('dsh-session:') >= 0) continue
-				try { attachReferencedPath(p, sid, refBasename(p)) } catch (err) { /* 忽略：建卡失败不影响输入 */ }
+				// **统一成绝对路径（0.29.0 用户要求）。**
+				//
+				// 官方 `@` 补全插入的是工作区相对路径（`src/a.md`），而官方
+				// file 引用的 codec 是恒等映射（serialize: ref => ref）——
+				// 模型最终看到的就是这个相对路径，得自己猜工作区根，
+				// 实测因此反复试探、耗掉不少上下文。
+				//
+				// 解析不出来（无会话根 / 越界 ../）时 absolutePath 原样返回，
+				// 此时行为与改造前一致，不会把路径弄坏。
+				const abs = absolutePath(p, currentWorkspaceRoot(sid))
+				try { attachReferencedPath(abs, sid, refBasename(p)) } catch (err) { /* 忽略：建卡失败不影响输入 */ }
 			}
 		}
 
@@ -767,7 +777,7 @@
 						// 先把「@ 引用但还没有卡」的路径补上卡片（用户要求 1）：
 						// 不管文件是拖进来的还是 @ 引用的，输入框里有引用就该有卡。
 						syncReferencedCards(sid, occ)
-						pruneAttached(sid, occ, true)
+						pruneAttached(sid, occ)
 						return
 					}
 					// 草稿清空：先摘卡片、保留文件，等确认。
@@ -784,35 +794,61 @@
 						}
 					}
 				}
+				// ---- 订阅优先，轮询兜底（0.29.0 改造）----
+				//
+				// tick 读草稿投影里的 occurrences，决定「哪些附件还算被引用」，
+				// 是回收判定的唯一输入 —— **漏一次就是数据丢失**（§6.1 三次事故）。
+				//
+				// 0.28.x 之前这里只有 200ms 轮询，注释写着「官方没有草稿订阅能力」。
+				// **那句话是错的**：shell.state 是 createSnapshotStore(compose()) 的产物，
+				// 而 createSnapshotStore 返回 { getSnapshot, subscribe, update, set }
+				// （已在 app.asar 的 web-frontend 包里核实实现）。
+				//
+				// 它当时从未生效的真正原因是**挂载顺序**：本 effect 在首次挂载时运行，
+				// 而 bridge.shell 由 FaBridge 自己的 effect 稍后才赋值 —— 此刻读到的是 null，
+				// 订阅分支直接跳过；随后轮询被无条件装上，于是只有轮询在跑。
+				//
+				// 现在的策略：
+				//   1. 先尽力订阅（bridge.shell 可用时）
+				//   2. shell 还没就绪 → 短间隔重试接入，最多 RETRY 次
+				//   3. 订阅成功 → **不装轮询**（避免双跑）
+				//   4. 订阅始终失败 → 保留轮询兜底（宁可多跑，也不能漏判）
 				let unsubscribe = null
-				try {
-					const st = bridge.shell === null ? null : bridge.shell.state
-					if (st !== null && st !== void 0 && typeof st.subscribe === 'function') {
-						unsubscribe = st.subscribe(tick)
-					}
-				} catch (err) { unsubscribe = null }
-				// ---- 为什么这里保留轮询（而不是改成订阅）----
-				//
-				// tick 读的是草稿投影里的 occurrences，它决定「哪些附件还算被引用」，
-				// 是回收判定的唯一输入。**这块漏一次就是数据丢失。**
-				//
-				// 检查过所有可能的订阅源，没有一个可用：
-				//   • shell.state     → 实测是 { phase, claim? } 普通对象，
-				//                       既无 getSnapshot 也无 subscribe
-				//                       （上面那个 st.subscribe 分支从未生效过）
-				//   • shell.snapshot  → 每次访问新建对象，没有订阅
-				//   • inputTriggers   → 只服务触发词补全，不广播草稿变化
-				//
-				// MutationObserver 观察 composer 理论上可行，但有两个缺口：
-				//   1. chip 增删有时只改数据属性，不一定产生 childList 变更
-				//   2. 发送导致的清空可能先于 observer 回调
-				// 这一层判错 = 文件被真删且不可恢复（§6.1 三次事故）。
-				//
-				// 所以：**这里宁可保留 200ms 轮询**。成本很低（每轮读一个快照 + 比较几个字段），
-				// 换来"绝不会因漏事件而误删"。等官方暴露草稿订阅能力再改。
-				const timer = setInterval(tick, 200)
+				let timer = null
+				let retryTimer = null
+				let retries = 0
+				const RETRY_MAX = 25 // 25 × 120ms ≈ 3s，足够等 FaBridge 挂载
+				const trySubscribe = () => {
+					if (typeof unsubscribe === 'function') return true
+					try {
+						const st = bridge.shell === null ? null : bridge.shell.state
+						if (st !== null && st !== void 0 && typeof st.subscribe === 'function') {
+							unsubscribe = st.subscribe(tick)
+							// 订阅已生效：立刻停掉兜底轮询，避免双跑
+							if (timer !== null) { clearInterval(timer); timer = null }
+							return true
+						}
+					} catch (err) { unsubscribe = null }
+					return false
+				}
+				// 首次尝试
+				if (!trySubscribe()) {
+					// shell 尚未就绪：短间隔重试（FaBridge 挂载后就能接上）
+					retryTimer = setInterval(() => {
+						retries += 1
+						if (trySubscribe() || retries >= RETRY_MAX) {
+							clearInterval(retryTimer)
+							retryTimer = null
+							// 放弃订阅 → 确保轮询在跑（兜底）
+							if (typeof unsubscribe !== 'function' && timer === null) timer = setInterval(tick, 200)
+						}
+					}, 120)
+					// 兜底轮询也先装上：万一订阅始终接不上，判据仍然有输入
+					timer = setInterval(tick, 200)
+				}
 				return () => {
-					clearInterval(timer)
+					if (timer !== null) clearInterval(timer)
+					if (retryTimer !== null) clearInterval(retryTimer)
 					if (typeof unsubscribe === 'function') { try { unsubscribe() } catch (err) { /* 忽略 */ } }
 				}
 			}, [])
@@ -820,11 +856,49 @@
 
 
 			const sid = bridge.sessionId
+			// **卡片可见性判据（0.29.3 修「切换会话后卡片消失」）**
+			//
+			// 旧实现只按 `e.sessionId === bridge.sessionId` 过滤，而 bridge.sessionId
+			// 由 FaBridge 的 effect 写入 —— 切换会话的瞬间它仍是**上一个会话**的 id，
+			// 于是旧会话的卡片被隐藏；切回来时又要等一次 effect 才恢复，
+			// 用户看到的就是「卡片没了，等输入框更新才回来」。
+			//
+			// 真正的判据应该是**当前草稿是否还引用着这个路径**，而不是 ID 是否相等：
+			// 只要这份引用还在输入框里，对应的卡片就该在。
+			// 这里用草稿 occurrences 做正向确认，ID 只作为「拿不到草稿时」的兜底。
+			let liveKeys = null
+			try {
+				const snap = readShellSnapshot(bridge.shell)
+				const occ = snap && Array.isArray(snap.occurrences) ? snap.occurrences : null
+				if (occ !== null) {
+					liveKeys = new Set()
+					for (const o of occ) {
+						if (o === null || typeof o !== 'object') continue
+						const raw = typeof o.clipboardText === 'string' && o.clipboardText !== '' ? o.clipboardText
+							: (typeof o.ref === 'string' ? o.ref : '')
+						if (raw === '') continue
+						let body = raw.charAt(0) === '@' ? raw.slice(1) : raw
+						if (body.charAt(0) === '"') {
+							body = body.slice(1)
+							if (body.charAt(body.length - 1) === '"') body = body.slice(0, -1)
+						}
+						const k = canonicalPath(body)
+						if (k !== '') liveKeys.add(k)
+					}
+				}
+			} catch (err) { liveKeys = null }
 			const entries = Array.from(attached.values()).filter(e => {
-				// 正常按会话过滤；但粘贴/拖入可能发生在会话桥就绪前（sessionId 为空），
-				// 这类条目属于"当前会话"，不能因空 id 与 sid 不匹配而隐藏。
-				if (sid === '') return true
-				return e.sessionId === sid || e.sessionId === ''
+				// 拿不到草稿（桥未就绪 / 尚无快照）→ 退回 ID 过滤，保持旧行为
+				if (liveKeys === null) {
+					if (sid === '') return true
+					return e.sessionId === sid || e.sessionId === ''
+				}
+				// 草稿里正引用着这个路径 → 无论 sessionId 是否已刷新，都显示
+				const key = canonicalPath(e.path)
+				if (key !== '' && liveKeys.has(key)) return true
+				// 上传中（还没插 chip）的卡片也必须可见，否则拖入即消失
+				if (e.status === 'uploading') return true
+				return false
 			})
 			if (entries.length === 0) return null
 			// 新增条目时滚到末尾（与官方一致），静默处理 scrollLeft
@@ -909,20 +983,39 @@
 						return react.createElement('div', {
 							key: e.id,
 							className: 'dfa-card dfa-text-card',
-							title: '点击把内容填入输入框（卡片与文件会一并移除）',
-							// 整卡点击 = 填入。× 按钮内部先 stopPropagation，
-							// 所以点叉不会冒泡到这里触发两次操作。
-							onClick: injectText,
+							// 点击整卡 = **在侧边栏打开这份文本**（用户明确要求）。
+							//
+							// 文本卡片本身有真实落盘文件：attachTextCard 走 reserve/fill
+							// 写了一个 .txt 副本，e.path 指向它。所以它和其它文件卡
+							// 走完全同一条打开链路 —— openRefTarget 的 'auto' 分支
+							// 优先侧边栏预览，宿主不支持时才退回系统程序。
+							//
+							// **不要**为此单独造一个浮层预览：那会让「打开文件」
+							// 出现两套语义，用户还得记住哪类卡片用哪种。
+							title: '点击在侧边栏中打开',
+							onClick: () => {
+								if (typeof e.path === 'string' && e.path !== '') openRefTarget(e.path, 'auto')
+								else announce('这条文本卡片没有落盘文件')
+							},
 							role: 'button',
 							tabIndex: 0,
 							onKeyDown: (ev) => {
-								if (ev && (ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); injectText() }
+								if (ev && (ev.key === 'Enter' || ev.key === ' ')) {
+									ev.preventDefault()
+									if (typeof e.path === 'string' && e.path !== '') openRefTarget(e.path, 'auto')
+								}
 							},
 						},
 							react.createElement('span', { className: 'dfa-icon', 'aria-hidden': true }, FaFileIcon(e.name)),
 							react.createElement('span', { className: 'dfa-body' },
 								react.createElement('span', { className: 'dfa-name' }, e.name),
-								react.createElement('span', { className: 'dfa-meta dfa-meta-action' }, '填入到输入框 · ' + faSizeText(e.size)),
+								// 次要操作：悬停时出现蓝色虚线下划线，点击才执行「填入输入框」。
+								// stopPropagation：否则会冒泡到整卡点击、连带打开预览。
+								react.createElement('span', {
+									className: 'dfa-meta dfa-meta-action dfa-action-link',
+									title: '把这段文字填入输入框（卡片与文件会一并移除）',
+									onClick: (ev) => { ev.stopPropagation(); injectText() },
+								}, '填入到输入框'),
 							),
 							FaRemoveButton(onRemove),
 						)

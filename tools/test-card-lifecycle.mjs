@@ -116,7 +116,7 @@ function loadWithProbe(fetchLog) {
   const probe =
     '\n\t\tglobalThis.__DFA_PROBE__ = { attachFile, attached, detachFile, releaseEntry, ' +
     'requestRelease, findAttachedByPath, pruneAttached, clearAttachedFor, attachTextCard, ' +
-    'replaceDraftRefWithText, appendTextBlockToDraft, emitAttached, isManagedCopy, bridge, saveFileToHost, runPendingSweep, queueSweep, markSentPath, sentPaths };\n\t\t'
+    'replaceDraftRefWithText, appendTextBlockToDraft, emitAttached, isManagedCopy, bridge, saveFileToHost, runPendingSweep, queueSweep, markSentPath, sentPaths, getLastPruneSig: () => lastPruneSig, getClientAuditQueue: () => clientAuditQueue, resetAuditDedupe: () => { clientAuditLastAt.clear(); clientAuditQueue = [] } };\n\t\t'
   const marker = '\n\t\texports.apply = apply'
   const idx = tail.lastIndexOf(marker)
   assert.ok(idx > 0, '未找到 factory 的 exports.apply 语句')
@@ -572,6 +572,53 @@ await check('零拷贝路径（不在附件目录）不回收', async () => {
     assert.equal(log.filter((c) => c.url === '/dsh-file-attachment/release').length, 0, '零拷贝原文件绝不能删')
   })
 })
+
+
+// ============================================================
+// prune.enter 去重：状态不变就不该再记（日志刷屏回归）
+//
+// 现场：日志 2416 行里 1944 行是 client.prune.enter（80%），
+// 状态一动不动也每 1.5 秒记一条，把 sweep.* / card.* 全淹了。
+// 根因是「用时间窗去重」对付「周期性轮询」：窗口一过就再记一条。
+// 修复换成「状态签名去重」：签名相同直接不记。
+//
+// **测法要点（第一版就栽在这里）**：必须每次调用前清掉 ca() 的
+// CLIENT_AUDIT_DEDUPE_MS 时间窗。否则时间窗会把 10 次重复调用全吞掉，
+// 于是「修了」和「没修」都通过 —— 假绿。清了时间窗，剩下的才只有
+// 签名去重在起作用。
+await check('prune.enter 状态不变时不重复记录（刷屏根因）', async () => {
+  await withFresh(async (probe) => {
+    const p1 = 'C:\\ws\\.dsh-file-attachment\\2026-12-06\\a.png'
+    probe.attachFile({ id: 'fa1', name: 'a.png', path: p1, isImage: true, url: null, size: 1, sessionId: 's1', status: 'ready' })
+
+    const occ = [{ clipboardText: '@' + p1, ref: '@' + p1, offset: 0, length: 6 }]
+
+    // 第 1 次：状态从空 → 有卡有引用，签名变化，应当记录
+    probe.resetAuditDedupe()
+    probe.pruneAttached('s1', occ)
+    const sig1 = probe.getLastPruneSig()
+    assert.ok(typeof sig1 === 'string' && sig1 !== '', '首次 prune 应记录状态签名')
+    assert.equal(probe.getClientAuditQueue().length, 1, '状态首次出现应记一条')
+
+    // 第 2..10 次：完全相同的状态（模拟 tick 每 200ms 跑、状态没变）
+    // 每次前清时间窗，确保能测到「签名去重」而不是「时间窗去重」
+    let added = 0
+    for (let i = 0; i < 10; i++) {
+      probe.resetAuditDedupe()
+      probe.pruneAttached('s1', occ)
+      added += probe.getClientAuditQueue().length
+    }
+    assert.equal(added, 0, '状态未变时重复 prune 不应产生任何日志（加到 ' + added + ' 条就是一分钟刷 90+ 条的根因）')
+
+    // 第 11 次：草稿引用消失 → 状态确实变了，必须记一条
+    probe.resetAuditDedupe()
+    probe.pruneAttached('s1', [])
+    const sig2 = probe.getLastPruneSig()
+    assert.notEqual(sig2, sig1, '状态真正变化时签名必须更新')
+    assert.equal(probe.getClientAuditQueue().length, 1, '状态变化时应记一条')
+  })
+})
+
 
 console.log(failed === 0 ? '\n全部通过' : `\n${failed} 项失败`)
 process.exit(failed === 0 ? 0 : 1)

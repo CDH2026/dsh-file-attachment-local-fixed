@@ -44,7 +44,7 @@ function loadProbe(fetchLog) {
   const tail = clientRaw.slice(start)
   const probe =
     '\n\t\tglobalThis.__R__ = { attached, attachFile, attachReferencedPath, findAttachedByPath, ' +
-    'refSizes, knownRefSize, emitAttached, bridge, probeMissingRefs, pendingProbeReset, setEntryStatus, ' +
+    'refSizes, knownRefSize, emitAttached, bridge, probeMissingRefs, pendingProbeReset, setEntryStatus, resolveId, canonicalPath: canonicalPath, canonicalPathOf: (x) => canonicalPath(x), absolutePath, ' +
     'spyAttachedNotify: (fn) => { attachedListeners.add(fn); return () => attachedListeners.delete(fn) } };\n\t\t'
   const marker = '\n\t\texports.apply = apply'
   const idx = tail.lastIndexOf(marker)
@@ -183,13 +183,16 @@ const P = 'C:\\ws\\.dsh-file-attachment\\2026-12-06\\image-6.png'
 // ============================================================
 {
   // 已探测过的路径，建卡时应直接带上 size（而不是 0）
+  // 0.29.0 起 refSizes 的键是**规范形态**（canonicalPath），
+  // 因为宿主回的路径形态与建卡时存的可能不同（反斜杠/相对路径）。
   r.attached.clear()
-  r.refSizes.set(P, 9064)
+  const Pcanon = r.canonicalPathOf(P)
+  r.refSizes.set(Pcanon, 9064)
   const card = r.attachReferencedPath(P, 's1', 'image-6.png')
   ok('已知大小的路径，引用建卡应立即带 size',
     card !== null && card.size === 9064,
     'size=' + (card === null ? 'null' : card.size))
-  r.refSizes.delete(P)
+  r.refSizes.delete(Pcanon)
 }
 
 // 草稿阶段必须有触发探测的路径（否则 size 永远是 0）
@@ -256,19 +259,24 @@ const P = 'C:\\ws\\.dsh-file-attachment\\2026-12-06\\image-6.png'
 }
 
 // ============================================================
-// 根因四：合并后旧 id 悬空 → 缩略图回填落空 → 破损图标
+// 根因四：合并方向由「谁先建卡」决定 → 保留引用卡 → 破损图标
 // ============================================================
 //
-// 链路：粘贴图片时 attachFile 建卡（url=null，缩略图待生成）
+// 0.28.1 及更早（bug）：
+//   粘贴图片 attachFile 建卡（url=null，缩略图待生成）
 //   → tick 里 syncReferencedCards 抢先建了引用卡（url=/api/file?path=...）
-//   → 上传卡走合并被丢弃，只保留引用卡
-//   → fill 完成用 setEntryStatus(旧id, {url: base64}) 回填
-//   → 旧 id 已不在 attached → 静默落空
-//   → 卡片永远持有 /api/file（附件目录路径下该路由不可用）→ 破损缩略图
+//   → **保留引用卡、丢弃上传卡**（方向由先后决定，与注释承诺相反）
+//   → 卡片持有 /api/file 这条「0 字节占位」url → 破损缩略图
+//
+// 0.28.2 起（本用例断言的就是它）：
+//   合并方向按**身份**决定，不按先后：
+//     existing.referenced===true（引用卡） && entry.referenced===false（上传卡）
+//     → 保留上传卡，引用卡退出表并把 id 重定向过来
+//   → 上传卡 url 留空，等 fill 回填 base64，破损态根本不出现
 {
   r.attached.clear()
   r.pendingProbeReset()
-  const P2 = 'C:\\ws\\.dsh-file-attachment\\2026-12-06\\shot.png'
+  const P2 = 'C:\\\\ws\\\\.dsh-file-attachment\\\\2026-12-06\\\\shot.png'
 
   // 1) 引用卡先建（模拟 tick 抢跑），url 是 /api/file 形态
   const refCard = r.attachReferencedPath(P2, 's1', 'shot.png')
@@ -276,21 +284,29 @@ const P = 'C:\\ws\\.dsh-file-attachment\\2026-12-06\\image-6.png'
     refCard !== null && String(refCard.url).indexOf('/api/file') === 0,
     String(refCard === null ? '' : refCard.url))
 
-  // 2) 上传卡随后建卡（缩略图还没生成，url=null），应合并到引用卡
-  const uploadEntry = { id: 'faUp1', name: 'shot.png', path: P2, isImage: true, url: null, size: 0, sessionId: 's1', status: 'uploading' }
+  // 2) 上传卡随后建卡（缩略图还没生成，url=null）
+  const uploadEntry = { id: 'faUp1', name: 'shot.png', path: P2, isImage: true, url: null, size: 0, sessionId: 's1', status: 'uploading', referenced: false }
   const merged = r.attachFile(uploadEntry)
-  ok('上传卡合并到引用卡（只有一张）', r.attached.size === 1, '卡数=' + r.attached.size)
-  ok('合并返回的是保留那张', merged === refCard, '返回值不同')
+  ok('上传卡合并后仍然只有一张卡', r.attached.size === 1, '卡数=' + r.attached.size)
+  ok('保留的是上传卡（按身份决定方向，不按先后）', merged === uploadEntry,
+    'merged.id=' + String(merged && merged.id) + ' 期望 faUp1')
+  ok('引用卡已退出表', r.attached.has(refCard.id) === false, 'refCard.id=' + refCard.id)
+  ok('引用卡 id 被重定向到上传卡', r.resolveId(refCard.id) === 'faUp1',
+    'resolve(' + refCard.id + ')=' + r.resolveId(refCard.id))
+  ok('合并不继承引用卡的 /api/file 占位 url（破损根因）',
+    merged.url === null || String(merged.url).indexOf('/api/file') !== 0,
+    'url=' + String(merged.url))
 
-  // 3) fill 完成，用**上传卡的旧 id** 回填 base64 缩略图
+  // 3) fill 完成，回填 base64 缩略图（用上传卡自己的 id）
   r.setEntryStatus('faUp1', 'ready', { size: 38084, url: 'data:image/png;base64,AAAA' })
 
   ok('回填后缩略图变成 base64（不再是 /api/file）',
-    String(refCard.url).indexOf('data:image/') === 0,
-    'url=' + String(refCard.url).slice(0, 40) + ' ← 破损图标的直接原因')
-  ok('回填后 size 正确', refCard.size === 38084, 'size=' + refCard.size)
-  ok('回填后状态为 ready', refCard.status === 'ready', 'status=' + refCard.status)
+    String(merged.url).indexOf('data:image/') === 0,
+    'url=' + String(merged.url).slice(0, 40) + ' ← 破损图标的直接原因')
+  ok('回填后 size 正确', merged.size === 38084, 'size=' + merged.size)
+  ok('回填后状态为 ready', merged.status === 'ready', 'status=' + merged.status)
 }
+
 
 console.log('')
 if (fail === 0) console.log('全部通过  (' + pass + ' 项)')

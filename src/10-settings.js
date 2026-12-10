@@ -57,7 +57,7 @@
 							timeout: Math.min(600, Math.max(1, Math.floor(Number(vlmTimeout) || 60))),
 						},
 					}
-					const r = await fetch('/dsh-file-attachment/config', {
+					const r = await fetch(route('config'), {
 						method: 'POST',
 						headers: { 'Content-Type': 'application/json' },
 						body: JSON.stringify(body),
@@ -199,7 +199,7 @@
 			const [version, setVersion] = react.useState(null)
 			// 【已屏蔽 /version 拉取，保留代码以备后用】
 			// react.useEffect(() => {
-			// 	fetch('/dsh-file-attachment/version').then(r => r.json()).then(d => {
+			// 	fetch(route('version')).then(r => r.json()).then(d => {
 			// 		if (d.ok && d.version) setVersion(d.version)
 			// 	}).catch(() => { /* ignore */ })
 			// }, [])

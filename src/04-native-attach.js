@@ -121,6 +121,12 @@
 			attachMode = src.attachMode === 'copy' ? 'copy' : 'zero-copy'
 			if (!isDesktop()) attachMode = 'copy'
 			vlmCfg = normalizeVlmClient(src.vlm || src.mimo)
+			// 粘贴转卡片的字符阈值：可调（0 = 永不转卡片，纯文本一律原生粘贴）
+			if (typeof src.pasteTextThreshold === 'number' && isFinite(src.pasteTextThreshold) && src.pasteTextThreshold >= 0) {
+				pasteTextThreshold = Math.floor(src.pasteTextThreshold)
+			} else {
+				pasteTextThreshold = PASTE_TEXT_THRESHOLD_DEFAULT
+			}
 			acceptString = buildAccept()
 			faProviderCache = null // 主题或变体变化后重建 provider
 			faProviderKey = ''
@@ -151,7 +157,7 @@
 				configPromise = (async () => {
 					let cfg = null
 					try {
-						const r = await fetch('/dsh-file-attachment/config')
+						const r = await fetch(route('config'))
 						const env = await r.json()
 						if (env && env.ok === true && env.value && typeof env.value === 'object') cfg = env.value
 					} catch (err) { /* 无配置接口时保留默认 */ }

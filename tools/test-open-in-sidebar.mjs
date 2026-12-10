@@ -152,17 +152,18 @@ function makeEnv(opts) {
 
 // 把 openPathInSystem 打桩成记录器，再求值三个函数
 function buildOpeners(env) {
-  const fns = ['currentWorkspaceRoot', 'fileResourceAddress', 'openPathInSidebar', 'openRefTarget']
+  const fns = ['currentWorkspaceRoot', 'fileResourceAddress', 'resolveSidebarSessionId', 'openPathInSidebar', 'sidebarUnavailable', 'openRefTarget']
     .map((n) => extractFunction(chatSrc, n))
     .join('\n')
   return new Function(
-    'chatCtxRef', 'chatSessionId', 'bridge', 'openPathInSystem', 'announce',
+    'chatCtxRef', 'chatSessionId', 'bridge', 'openPathInSystem', 'announce', 'queueOpen',
     'let chatCtxRefLocal = chatCtxRef\n' +
     fns.replace(/chatCtxRef/g, 'chatCtxRefLocal') + '\n' +
     'return { openRefTarget, openPathInSidebar, fileResourceAddress }'
   )(env.ctx, env.sid === void 0 ? 's1' : env.sid, { sessionId: env.bridgeSid === void 0 ? '' : env.bridgeSid },
     (p, action) => { env.calls.system.push({ path: p, action }) },
-    () => {})
+    () => {},
+    (p) => { env.calls.queued = (env.calls.queued || []).concat(p) })
 }
 
 {
@@ -214,8 +215,13 @@ function buildOpeners(env) {
   env.bridgeSid = ''
   const api = buildOpeners(env)
   api.openRefTarget('C:\\ws\\a.md', 'auto')
-  ok('无会话 id → 不构造地址，退回系统程序',
-    env.calls.sidebar.length === 0 && env.calls.system.length === 1, JSON.stringify(env.calls))
+  // **0.29.4 行为变更（用户明确要求）**：侧边栏能力存在、只是会话还没就绪时，
+  // 应当**排队等待**，既不提示失败、也不回退系统程序。
+  // 旧断言（退回系统程序）描述的是被用户否掉的旧行为。
+  ok('无会话 id → 进入排队等待（不提示、不回退系统程序）',
+    env.calls.sidebar.length === 0 && env.calls.system.length === 0
+      && Array.isArray(env.calls.queued) && env.calls.queued.length === 1,
+    JSON.stringify(env.calls))
 }
 
 console.log('')

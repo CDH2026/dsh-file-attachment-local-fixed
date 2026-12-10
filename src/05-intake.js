@@ -34,6 +34,9 @@
 		let clientAuditQueue = []
 		let clientAuditTimer = null
 		const clientAuditLastAt = new Map() // dedupeKey -> 上次记录时间
+		// prune.enter 的「状态变化」判据：只有签名变了才记。
+		// 不用 ca() 的时间窗去重——tick 是周期性的，时间窗对它永远失效。
+		let lastPruneSig = ''
 
 		/**
 		 * 记一条客户端审计事件。
@@ -63,7 +66,7 @@
 			const items = clientAuditQueue
 			clientAuditQueue = []
 			try {
-				void fetch('/dsh-file-attachment/audit', {
+				void fetch(route('audit'), {
 					method: 'POST',
 					headers: { 'content-type': 'application/json' },
 					body: JSON.stringify({ items }),
@@ -128,6 +131,36 @@
 			// 盘符统一大写（c:/x → C:/x）
 			if (/^[a-z]:\//i.test(s)) s = s.charAt(0).toUpperCase() + s.slice(1)
 			return s
+		}
+
+		/**
+		 * 把「工作区相对路径」解析成绝对路径（按会话工作区根拼接）。
+		 *
+		 * **为什么需要它（0.29.0 用户要求）：**
+		 * 官方 `@` 补全插入的是工作区**相对**路径（`src/a.md`），而官方 file 引用的
+		 * `codec.serialize` 是**恒等映射** `ref => ref` —— 实测确认：
+		 *   codec: { clipboardText: (ref) => ref, serialize: (ref) => Promise.resolve(ref) }
+		 * 也就是说模型拿到消息正文时看到的就是 chip 的 ref 原文，相对路径原样进模型。
+		 * 模型在不知道工作区根的情况下要自己猜，实测多次为了定位文件反复试探、耗掉上下文。
+		 *
+		 * **只做拼接，不做 realpath**：与 canonicalPath 同一原则——relpath 解析
+		 * 不需要触碰文件系统，也就不会因为文件不存在/权限失败而失手。
+		 *
+		 * @param {string} p 任意形态路径
+		 * @param {string} root 会话工作区根（绝对路径）；缺失时原样返回规范形态
+		 * @returns {string} 绝对路径；无法解析时返回规范形态的 p（绝不返回空串吞掉值）
+		 */
+		function absolutePath(p, root) {
+			const c = canonicalPath(p)
+			if (c === '') return ''
+			// 已是绝对：盘符形式 / UNC / 以 / 开头（含 /posix）
+			if (/^[A-Za-z]:\//.test(c) || c.startsWith('//') || c.charAt(0) === '/') return c
+			const r = canonicalPath(root)
+			if (r === '') return c
+			// 去掉相对路径开头的 ../：越界的相对路径不该被硬拼成畸形字符串，
+			// 交给调用方按"无法解析"处理（保持原样更诚实）。
+			if (c === '..' || c.startsWith('../')) return c
+			return r + '/' + c
 		}
 
 		// 路径键 → 卡片 id 的双向索引。
@@ -241,7 +274,43 @@
 
 			// ---- 去重守卫（本次改造的关键）----
 			const existing = findAttachedByPath(entry.path, entry.sessionId)
-			if (existing !== null) {
+			// **合并方向必须以「上传卡」为准，但旧实现做不到。**
+			//
+			// 旧实现的守卫是「先找到已有卡 → 把新条目并进去」，于是合并方向
+			// 完全由「谁先建卡」决定。而建卡顺序是：@ 引用卡（syncReferencedCards
+			// 每 200ms 扫一遍草稿）经常抢在上传卡之前建出来，此时 existing 是
+			// 引用卡，upload 卡反而被丢弃——与注释承诺的「以上传卡为准」相反。
+			//
+			// 后果（日志 12-06 15:27:27 实证）：
+			//   attach-ref fa2  hasUrl=true   ← 引用卡的 url 是 /api/file 占位路由
+			//   merge-upload    kept=fa2 dropped=fa3
+			//   fill.ok         size=38084    ← 真实内容此时才写入
+			// 被保留的 fa2 挂着一条「内容还不存在」的 url，<img> 立刻解码失败
+			// → 界面上先出现**破损缩略图**；等 base64 回填覆盖才变好。
+			//
+			// 现在按「身份」而不是「先后」决定合并方向：
+			//   referenced=true（引用卡，无本地副本） + 新来的 referenced=false（上传卡）
+			//   → **保留上传卡，把引用卡并进来**，并把引用卡的 id 重定向到上传卡。
+			if (existing !== null && existing.referenced === true && entry.referenced === false) {
+				// 上传卡信息更全（真实 size、uploading 状态、稍后回填 base64 url）。
+				// **绝不继承引用卡的 url。**
+				// 上传卡此刻指向的是 0 字节占位（reserve 已建、fill 未完成），
+				// 而引用卡 url 是 /api/file?path=<同一路径> → 服务端读到 0 字节
+				// → <img> 解码失败 → 破损图标。
+				// 正确做法是留空 url，等 fill 完成回填 base64 缩略图（见 runFillTask）。
+				// 这也顺带修掉「先破后好」的视觉过程：破损态根本不会出现。
+				if (typeof existing.size === 'number' && existing.size > 0 && !(typeof entry.size === 'number' && entry.size > 0)) {
+					entry.size = existing.size
+				}
+				// 引用卡退出表：它的身份被上传卡接管，绝不能再留一张（双卡根因）。
+				unindexCard(existing)
+				attached.delete(existing.id)
+				aliasIds.set(existing.id, entry.id)
+				ca('card.merge-ref-into-upload', {
+					keptId: entry.id, droppedId: existing.id, path: entry.path,
+					total: attached.size,
+				}, 'merge-ref:' + entry.path)
+			} else if (existing !== null) {
 				// 合并方向：**以上传卡为准**，因为它的信息更全
 				// （url 是本地生成的 base64 缩略图、size 是真实字节数、status 有上传态）。
 				//
@@ -301,26 +370,36 @@
 		function attachReferencedPath(p, sid, label) {
 			if (typeof p !== 'string' || p === '') return null
 			if (typeof sid !== 'string' || sid === '') return null
+			// **入口归一化（0.29.0）：一律先转成绝对路径。**
+			// 两个原因：
+			//  1. 官方 @ 补全给的是相对路径，而模型看到的就是 chip.ref
+			//     （官方 codec 是恒等映射），相对路径会让模型猜工作区根；
+			//  2. 本函数的 image url 走宿主 /api/file，而 serveFile 明确要求
+			//     `isAbsolute(path)`，相对路径直接 400 → 缩略图破损。
+			// 无法解析时 absolutePath 原样返回，退化为改造前行为。
+			const absPath = absolutePath(p, currentWorkspaceRoot(sid))
 			// 已经由插件上传过（副本或零拷贝）→ 卡片已在，不重复建。
-			const existing = findAttachedByPath(p, sid)
+			const existing = findAttachedByPath(absPath, sid)
 			if (existing !== null) return existing
 			const name = typeof label === 'string' && label !== '' ? label : (refBasename(p) || p)
-			const img = isImagePath(p)
+			const img = isImagePath(absPath)
 			const entry = {
 				id: 'fa' + (++faSeq),
 				name,
-				path: p,
+				path: absPath,
 				isImage: img,
 				// **图片必须给 url，否则附件条会退化成文件卡。**
 				// 渲染分支是 `if (e.isImage && e.url)` → 缩略图，否则 → 240×64 文件卡。
 				// @ 引用原先 url 恒为 null，于是同一张图在聊天区是缩略图、
 				// 在输入框附件条里却显示成一张"文件卡"，视觉上重复且不像图片。
 				// 这里用宿主文件路由给缩略图（引用的是用户原文件，没有本地 base64 副本）。
-				url: img ? ('/api/file?path=' + encodeURIComponent(p)) : null,
+				// **必须传绝对路径**：宿主 serveFile 的第一道校验就是 isAbsolute，
+				// 相对路径会直接 400，<img> 拿到错误响应 → 破损缩略图。
+				url: img ? ('/api/file?path=' + encodeURIComponent(absPath)) : null,
 				// @ 引用只拿得到路径，大小要等失效探测（/stat）回来补。
 				// 走函数取值而不是直接读 refSizes 常量：该常量声明在 09-chat-render.js，
 				// 位置在本文件之后，直接访问会撞上 const 的暂时性死区（ReferenceError）。
-				size: knownRefSize(p),
+				size: knownRefSize(absPath),
 				sessionId: sid,
 				status: 'ready',
 				// 关键：标记为外部引用，永不回收
@@ -345,7 +424,7 @@
 			// 但这里要补的是**已知缺失的 size**，目的不同。
 			// 不绕 TTL 时，刚建卡的探测会被上一次探测挡掉，
 			// 表现就是"大小过好几秒才蹦出来"。
-			try { probeMissingRefs([p], true) } catch (err) { /* 忽略：探测失败不影响建卡 */ }
+			try { probeMissingRefs([absPath], true) } catch (err) { /* 忽略：探测失败不影响建卡 */ }
 			return entry
 		}
 		function detachFile(id) {
@@ -451,7 +530,7 @@
 				path: p, reason: reason || '',
 				stack: (() => { try { return String(new Error().stack || '').split('\n').slice(1, 6).join(' | ') } catch (e) { return '' } })(),
 			})
-			void fetch('/dsh-file-attachment/release', {
+			void fetch(route('release'), {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
 				body: JSON.stringify({
@@ -522,12 +601,22 @@
 		//   a) 刚刚**发送**了一条消息 → 文件已被那条消息引用，**不能删**
 		//   b) 用户手动把 chip 全删光（或全选退格）→ 文件没有任何引用了，**应该删**
 		// 早期实现一律按 (a) 处理，于是 (b) 会留下永久孤儿文件（附件池残留）。
-		// 现在由调用方把"是否处于发送流程"作为 sending 传进来判定。
+		// 现行判据：**不在这里判断发送与否**。(a) 与 (b) 的区分交给
+		// queueSweep → runPendingSweep 的「是否在聊天区出现过」判据
+		// （见 08-icons.js 的 hasSentCanonical）。本函数只负责把"草稿里
+		// 已不再出现的卡片"摘掉，并区分要不要进回收队列。
 		//
 		// @param {string} sid 会话 id
 		// @param {Array} occ 草稿 occurrences
-		// @param {boolean} sending 本会话是否处于发送流程（submitting/adjudicating）
-		function pruneAttached(sid, occ, sending) {
+		//
+		// **第三个参数 `sending` 已移除（0.28.2）。**
+		// 它是 0.18.x「用 phase 判断是否发送」的残留：那条判据在普通发送路径上
+		// 恒为 plain，必然失败（两次数据丢失事故的根因，见 HANDOFF §6.1）。
+		// 后来判据换成了 chatSentRefs，参数却没删，而是被调用方恒定传 true
+		// 「掩盖」——比没有这个参数更危险：下一个读代码的人会误以为
+		// 「发送中」是个有效判据，然后照着它写新逻辑（审查报告 P2-8）。
+		// 现在彻底移除；若将来真需要发送态，应作为一个**有真实来源**的入参重新引入。
+		function pruneAttached(sid, occ) {
 			const live = new Set()
 			for (let i = 0; i < occ.length; i++) {
 				const o = occ[i]
@@ -539,18 +628,23 @@
 			const doomed = []
 			// 这张快照是排查「卡片重复 / 图片消失」的核心证据：
 			// live 里有什么、卡片判断"在不在草稿里"，一眼可见。
-			// 只在**卡片集合或草稿引用集合发生实质变化**时记一条。
 			//
-			// 旧键把 occ.length 拼进去，而 occ.length 在输入过程中不断变化，
-			// 于是去重完全失效 —— 实测一分钟刷了 94 条，把真正的信号淹没了。
-			// 现在键只取「卡片 id 序列 + live 路径集合」，同一状态重复进入不再记录。
-			ca('prune.enter', {
-				sid, occCount: occ.length, sending: sending === true,
-				liveCount: live.size,
-				cards: [...attached.values()].map((e) => ({
-					name: e.name, seen: e.seen === true, ref: e.referenced === true,
-				})).slice(0, 10),
-			}, 'prune:' + sid + ':' + [...attached.keys()].join(',') + ':' + [...live].join('|'))
+			// **只在状态真正变化时记一条（0.28.2 修）。**
+			// 旧实现依赖 ca() 的 1500ms 时间窗去重，而 tick 每 200ms 一跳：
+			// 状态一动不动，窗口一过就再记一条 → 实测 1944 条，占日志 80%，
+			// 把 sweep.* / card.* 这些真正的信号淹没了。
+			// 「时间窗去重」对周期性轮询天然无效，必须换成「状态变化去重」。
+			const pruneSig = 'prune:' + sid + ':' + [...attached.keys()].join(',') + ':' + [...live].join('|')
+			if (pruneSig !== lastPruneSig) {
+				lastPruneSig = pruneSig
+				ca('prune.enter', {
+					sid, occCount: occ.length,
+					liveCount: live.size,
+					cards: [...attached.values()].map((e) => ({
+						name: e.name, seen: e.seen === true, ref: e.referenced === true,
+					})).slice(0, 10),
+				}, pruneSig)
+			}
 			for (const [id, e] of attached) {
 				if (e.sessionId !== sid) continue
 				// 没有路径的条目不该按引用判定（正常情况下不会有）。
@@ -667,7 +761,25 @@
 			const shell = bridge.shell
 			if (shell === null || typeof path !== 'string' || path === '') return
 			const plain = '@' + path
-			const quoted = '@"' + path + '"'
+			// **按规范键比对，不能精确比较字符串（0.29.3 修）。**
+			// 卡片里的 path 是 absolutePath 归一化后的正斜杠形态，
+			// 而 chip 的 clipboardText 来自宿主返回的路径（Windows 上是反斜杠），
+			// 两者形态不同 → 精确比较永远匹配不上 → 叉掉卡片时 chip 删不掉，
+			// 表现为「卡片消失了但 chip 还在」，随后再删那个空格时
+			// syncReferencedCards 又按 chip 重建卡片 → 卡片"复活"。
+			//
+			// 这与 §4.1 的约定一致：任何"按路径找东西"的比较都必须过 canonicalPath。
+			const wantKey = canonicalPath(path)
+			const samePath = (clip) => {
+				if (typeof clip !== 'string' || clip === '') return false
+				let body = clip
+				if (body.charAt(0) === '@') body = body.slice(1)
+				if (body.charAt(0) === '"') {
+					body = body.slice(1)
+					if (body.charAt(body.length - 1) === '"') body = body.slice(0, -1)
+				}
+				return canonicalPath(body) === wantKey
+			}
 			for (let n = 0; n < 64; n++) {
 				const snap = readShellSnapshot(shell)
 				if (snap === null || snap === void 0 || typeof snap.draft !== 'string') return
@@ -681,7 +793,7 @@
 					const o = occ[i]
 					if (o === null || typeof o !== 'object') continue
 					if (typeof o.clipboardText !== 'string' || typeof o.offset !== 'number') continue
-					if (o.clipboardText !== plain && o.clipboardText !== quoted) continue
+					if (!samePath(o.clipboardText)) continue
 					target = o
 					break
 				}
@@ -694,32 +806,31 @@
 					if (ok === false) return
 					continue
 				}
-				// 2) 退化为纯文本引用（chip 已被拍平，或用户手工输入的 @路径）
-				let idx = -1
-				let token = plain
-				for (let i = 0; i <= draft.length; i++) {
-					const p = draft.indexOf(plain, i)
-					if (p === -1) break
-					if (p === 0 || isSpace(draft.charCodeAt(p - 1))) { idx = p; break }
-				}
-				if (idx === -1) {
-					for (let i = 0; i <= draft.length; i++) {
-						const p = draft.indexOf(quoted, i)
-						if (p === -1) break
-						if (p === 0 || isSpace(draft.charCodeAt(p - 1))) { idx = p; token = quoted; break }
+				// 2) 退化为纯文本引用（chip 已被拍平，或用户手工输入的 @路径）。
+				// 这里也按规范键找：回到扫描 token 再用 samePath 判定，
+				// 避免「反斜杠 chip 文本 vs 正斜杠卡片路径」再次错过。
+				let hit = null
+				try {
+					const tokens = scanRefTokens(draft)
+					for (const tk of tokens) {
+						if (tk === null || typeof tk !== 'object') continue
+						if (tk.kind === 'session') continue
+						if (!samePath(tk.raw)) continue
+						hit = tk
+						break
 					}
-				}
-				if (idx === -1) return
-				let endIdx = idx + token.length
+				} catch (err) { hit = null }
+				if (hit === null) return
+				let endIdx = hit.end
 				if (draft.charCodeAt(endIdx) === 32) endIdx += 1
-				const start = faDetectIndexOf(snap, idx)
+				const start = faDetectIndexOf(snap, hit.start)
 				const end = faDetectIndexOf(snap, endIdx)
 				if (typeof shell.insertText === 'function') {
 					const ok = shell.insertText('', { draftRev: snap.draftRev, start, end })
 					if (ok === false) return
 				} else if (typeof shell.setDraft === 'function') {
 					// 兜底路径：无 insertText 的旧宿主才整篇重写（会拍平 chip，属已知代价）
-					shell.setDraft(draft.slice(0, idx) + draft.slice(endIdx))
+					shell.setDraft(draft.slice(0, hit.start) + draft.slice(endIdx))
 				} else return
 			}
 		}
@@ -784,7 +895,7 @@
 		}
 		// 一次性保存（保留给不经过占位的老路径 / 小文件）
 		async function saveFileToHost(fileName, b64, sessionId) {
-			const value = await postJson('/dsh-file-attachment/save', { name: fileName, data: b64, sessionId })
+			const value = await postJson(route('save'), { name: fileName, data: b64, sessionId })
 			if (typeof value.path !== 'string' || value.path === '') throw new Error('宿主保存返回缺少 path')
 			return value
 		}
@@ -796,12 +907,12 @@
 		 * 上传期间用户改草稿/发送/全选删除，都不会让已开始的这条上传变成孤儿。
 		 */
 		async function reserveFileOnHost(fileName, sessionId, hash) {
-			return postJson('/dsh-file-attachment/reserve', { name: fileName, sessionId, hash: typeof hash === 'string' ? hash : '' })
+			return postJson(route('reserve'), { name: fileName, sessionId, hash: typeof hash === 'string' ? hash : '' })
 		}
 		/**
 		 * 把内容填进预留的占位路径。
 		 * @returns {Promise<object>} { path, size, filled } 或 { path, missing: true }
 		 */
 		async function fillFileOnHost(path, b64, sessionId) {
-			return postJson('/dsh-file-attachment/fill', { path, data: b64, sessionId })
+			return postJson(route('fill'), { path, data: b64, sessionId })
 		}

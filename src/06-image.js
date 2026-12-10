@@ -7,9 +7,14 @@
 			const dot = s.lastIndexOf('.')
 			return dot > 0 ? s.slice(dot + 1).toLowerCase() : ''
 		}
+		// GIF 判定：走扩展名，**不看 MIME**。
+		//
+		// 为什么删掉 MIME 分支：这个分支唯一的作用是"png 等格式若被错误标成
+		// image/gif 就按 GIF 处理"，但那只会让本就该缩放的图免于缩放。
+		// 而剪贴板来的 File.type 常为空或是错的（见 HANDOFF §6.10），
+		// 依赖它反而制造不确定性。扩展名是用户可见、可预期的事实。
 		function isGif(file) {
-			const t = String(file && file.type ? file.type : '').toLowerCase()
-			return t === 'image/gif' || fileExt(file && file.name) === 'gif'
+			return fileExt(file && file.name) === 'gif'
 		}
 		function loadImage(url) {
 			return new Promise((resolve, reject) => {
@@ -801,7 +806,7 @@
 			// 大段纯文本：超过阈值转成"文本卡片"，避免直接把几千行灌进输入框。
 			// 小段文本不干预，保持原生粘贴行为。
 			const text = typeof cd.getData === 'function' ? cd.getData('text/plain') : ''
-			if (typeof text !== 'string' || text.length < PASTE_TEXT_THRESHOLD) return
+			if (typeof text !== 'string' || text.length < pasteTextThreshold) return
 			e.preventDefault()
 			e.stopImmediatePropagation()
 			void attachTextCard(text)
@@ -976,6 +981,77 @@
 
 		// input.dock 槽：比 composer.dock 更早且不受 hero（首轮空白无底部栏）限制，
 		// 仅同步桥（actions/input/sessionId/conversation），不渲染可见文本。
+		// ---- 发送前把相对 @路径 接力补成绝对路径（0.29.0 用户要求）----
+		//
+		// 为什么需要它：官方 @ 补全插入的是**工作区相对路径**（src/a.txt），
+		// 而官方 file 引用的 codec 是恒等映射：
+		//     codec: { clipboardText: (ref) => ref, serialize: (ref) => Promise.resolve(ref) }
+		// 也就是说模型收到的消息正文里就是 @src/a.txt —— 模型不知道工作区根，
+		// 只能先猜再试，实测反复试探、耗掉大量上下文。
+		//
+		// **不动官方的插入，只在交付前接力。** 所有发送路径最终都汇聚到
+		// shell.deps.defaultSink(text, ...) 这一个函数（官方源码里 commitSend
+		// 的 3 条分支全部走它），因此这里改写是唯一的、也是最小的介入点：
+		// 草稿、chip、界面、撤销全部不受影响。
+		//
+		// 只改**看起来像工作区相对路径**的 token：
+		//   绝对路径（C:/…、//unc、/posix）→ 原样
+		//   会话引用（@[x](dsh-session:…)）→ 原样
+		//   带协议的 URL                  → 原样
+		//   越界（../）或解析失败          → 原样（宁可不动，也不能编错路径）
+		const ABSOLUTE_SINK_KEY = '__dfaAbsSinkInstalled'
+		function rewriteRefsToAbsolute(text, sid) {
+			if (typeof text !== 'string' || text === '') return text
+			if (text.indexOf('@') < 0) return text
+			const root = currentWorkspaceRoot(sid)
+			if (typeof root !== 'string' || root === '') return text
+			let tokens
+			try { tokens = scanRefTokens(text) } catch (err) { return text }
+			if (!Array.isArray(tokens) || tokens.length === 0) return text
+			let out = ''
+			let cursor = 0
+			let changed = false
+			for (const tk of tokens) {
+				if (tk === null || typeof tk !== 'object') continue
+				if (tk.kind === 'session') continue
+				if (typeof tk.path !== 'string' || tk.path === '') continue
+				// 已是绝对路径 / URL → 跳过
+				if (/^[A-Za-z]:[\\/]/.test(tk.path) || tk.path.startsWith('//') || tk.path.charAt(0) === '/') continue
+				if (/^[a-z][a-z0-9+.-]*:/i.test(tk.path)) continue
+				const abs = absolutePath(tk.path, root)
+				// absolutePath 解析不出来时原样返回：与输入相同就不算改动
+				if (typeof abs !== 'string' || abs === '' || abs === canonicalPath(tk.path)) continue
+				const mention = formatMention(abs, tk.kind === 'folder')
+				if (mention === undefined) continue
+				out += text.slice(cursor, tk.start) + mention
+				cursor = tk.end
+				changed = true
+			}
+			if (!changed) return text
+			out += text.slice(cursor)
+			return out
+		}
+		/**
+		 * 给一个 shell 实例装上 defaultSink 包装。
+		 *
+		 * 幂等：同一个 shell 只装一次（标记在 shell.deps 上）。
+		 * 失败静默：任何异常都退回原始 sink，绝不因为改写路径让消息发不出去。
+		 */
+		function installAbsoluteSink(shell, sid) {
+			try {
+				const deps = shell !== null && shell !== void 0 ? shell.deps : void 0
+				if (deps === null || deps === void 0 || typeof deps.defaultSink !== 'function') return
+				if (deps[ABSOLUTE_SINK_KEY] === true) return
+				const original = deps.defaultSink
+				deps[ABSOLUTE_SINK_KEY] = true
+				deps.defaultSink = function patchedDefaultSink(text, attachmentIds, mode, signal) {
+					let next = text
+					try { next = rewriteRefsToAbsolute(text, sid) } catch (err) { next = text }
+					return original.call(this, next, attachmentIds, mode, signal)
+				}
+			} catch (err) { /* 忽略：装不上就维持官方行为 */ }
+		}
+
 		function FaBridge(props) {
 			const sessionId = props.sessionId !== void 0 ? props.sessionId : ''
 			// inject 只传 sessionId（string 可靠）；shell/addImages 由本组件经 ctxRef 自行计算（dsh slot 对 inject 返回的 object/function 会丢失）
@@ -998,7 +1074,11 @@
 			} catch (err) { shell = null; addImages = null }
 			const input = readShellSnapshot(shell)
 			react.useEffect(() => {
+
+
 				bridge.shell = shell
+					// 发送前把相对 @路径 补成绝对（接力，不改官方插入）
+					installAbsoluteSink(shell, sessionId)
 				bridge.addImages = addImages
 				bridge.input = input
 				bridge.sessionId = sessionId

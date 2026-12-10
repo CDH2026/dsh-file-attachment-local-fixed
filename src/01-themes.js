@@ -24,7 +24,7 @@
 			if (faThemeLoading !== null && faThemeLoading.id === want) return faThemeLoading.promise
 			const promise = (async () => {
 				try {
-					const url = '/dsh-file-attachment/theme' + (want !== '' ? '?id=' + encodeURIComponent(want) : '')
+					const url = route('theme') + (want !== '' ? '?id=' + encodeURIComponent(want) : '')
 					const res = await fetch(url)
 					const env = await res.json()
 					if (!env || env.ok !== true || env.value === null || typeof env.value !== 'object') {

@@ -91,10 +91,15 @@ const clientSrc = fs.readFileSync(path.join(ROOT, 'lib', 'client.js'), 'utf8')
   const intakeSrc = fs.readFileSync(path.join(ROOT, 'src', '05-intake.js'), 'utf8')
   const caFn = extractFunction(intakeSrc, 'ca')
   const flushFn = extractFunction(intakeSrc, 'flushClientAudit')
+  // 路由前缀从 src/03-state.js 真实读取，不在这里重抄字面量：
+  // 重抄的话，改路由时桩与实现各说各话，测试断言的是桩自己编的字符串（假绿）。
+  const stateSrc = fs.readFileSync(path.join(ROOT, 'src', '03-state.js'), 'utf8')
+  const routePrefix = /const ROUTE_PREFIX = '([^']+)'/.exec(stateSrc)[1]
 
   const sent = []
+  // route() 作为**参数**注入函数体，避免在拼装的源码字符串里塞换行/引号。
   const env = new Function(
-    'fetch', 'setTimeout', 'clearTimeout',
+    'fetch', 'setTimeout', 'clearTimeout', 'route',
     'const CLIENT_AUDIT_DEDUPE_MS = 1500\n' +
     'const CLIENT_AUDIT_MAX = 200\n' +
     'const CLIENT_AUDIT_FLUSH_MS = 800\n' +
@@ -109,7 +114,9 @@ const clientSrc = fs.readFileSync(path.join(ROOT, 'lib', 'client.js'), 'utf8')
     // 若像最初那样立即回调，队列会在每次 ca() 后立刻被 flush 清空，
     // 就测不到"攒批"和"去重"了（第一版正是这么假绿的）。
     () => 1,
-    () => {}
+    () => {},
+    // 真实 route()：与产品同一份实现语义（前缀 + '/' + name）
+    (name) => routePrefix + '/' + name
   )
 
   // 基本写入

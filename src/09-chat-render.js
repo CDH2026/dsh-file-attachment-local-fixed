@@ -9,8 +9,24 @@
 		// 原生 image/file 附件块（多模态模型场景）→ 尽力渲染（renderMessageImages / 文件卡片）。
 		// 本插件自包含（无法 import dsh 包），全部 react.createElement + 内联样式复刻。
 
-		// 图片扩展名集合（与 host IMAGE_EXT 一致：png/jpg/jpeg/gif/webp/bmp）
-		const IMAGE_EXT_SET = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'])
+		// 图片扩展名集合 —— **多来源契约点，改动必须先看三处**。
+		//
+		// 1. 宿主 lib/index.js 的 IMAGE_EXT（VLM /describe 的准入闸门）
+		// 2. 官方 @ 引用的引用素材（dsh-client-ui-reference）
+		// 3. 浏览器能否解码 <img>（这才是本集合真正的边界）
+		//
+		// 之前只有 6 种（png/jpg/jpeg/gif/webp/bmp），于是 svg / ico / avif
+		// 这类「浏览器明明能显示」的图会被降级成文件卡——用户看到的是
+		// 「我传了张图，插件说它是文件」。
+		//
+		// 现在按**浏览器可解码**为准扩充；宿主 IMAGE_EXT 是 VLM 准入，
+		// 那是另一件事（不认识格式就不送模型），不要求与本表相同。
+		// heic/heif 例外：Chromium 默认不解码，放进来会得到破图，
+		// 所以仍归文件卡（要显示需转码，不在本插件职责内）。
+		const IMAGE_EXT_SET = new Set([
+			'png', 'jpg', 'jpeg', 'jfif', 'jpe', 'gif', 'webp', 'bmp', 'dib',
+			'svg', 'svgz', 'ico', 'cur', 'avif', 'apng', 'tif', 'tiff',
+		])
 		function isImagePath(p) {
 			if (typeof p !== 'string' || p === '') return false
 			const dot = p.lastIndexOf('.')
@@ -84,11 +100,21 @@
 			// 路径分支：
 			//   /@"[^"\n]*"?/  引号可选闭合（兼容官方的开引号目录形态）
 			//   /@[^\s]+/      无引号普通路径
-			const re = /(^|\s)(@"[^"\n]*"?|@[^\s]+)/gu
+			// **`@` 前的边界判定（0.29.0 修）**：
+			// 旧写法是 `(^|\s)` —— 要求 @ 前是行首或空白。两个后果：
+			//   1. 中文紧邻 @（用户输入常态，如「但有6张文件卡@C:\...\image-6.png」）
+			//      匹配失败 → 路径没被登记 → 已发出的附件被当孤儿真删（§6.2 事故）；
+			//   2. 括号、引号、逗号等标点紧邻 @ 时同样丢失。
+			//
+			// 改成「@ 前不能是标识符字符」的否定后行断言：
+			//   a@b.com   → @ 前是 'a'（标识符）→ 不匹配（邮箱不被当引用）
+			//   卡@C:/x   → @ 前是 '卡'（非标识符）→ 匹配（中文场景修好）
+			//   (见@a.md  → @ 前是 '见' → 匹配
+			const re = /(?<![A-Za-z0-9_.+\-])(@"[^"\n]*"?|@[^\s]+)/gu
 			let m = null
 			while ((m = re.exec(text)) !== null) {
-				const tokenStart = m.index + (m[1] || '').length
-				const raw = m[2]
+				const tokenStart = m.index
+				const raw = m[1]
 				if (typeof raw !== 'string' || raw.charAt(0) !== '@') continue
 				if (overlapsSession(tokenStart, tokenStart + raw.length)) continue
 				let path = raw.slice(1)
@@ -187,7 +213,7 @@
 			})
 			if (need.length === 0) return
 			try {
-				const res = await fetch('/dsh-file-attachment/stat', {
+				const res = await fetch(route('stat'), {
 					method: 'POST',
 					headers: { 'content-type': 'application/json' },
 					body: JSON.stringify({ paths: need, root: currentWorkspaceRoot(chatSessionId) || '' }),
@@ -213,7 +239,9 @@
 		 */
 		function knownRefSize(p) {
 			if (typeof p !== 'string' || p === '') return 0
-			const v = refSizes.get(p)
+			// **按规范键查（0.29.0）。** 宿主回的路径形态（反斜杠/相对）与
+			// 建卡时存的形态可能不同，精确比较会查不到 → 卡片显示 0B。
+			const v = refSizes.get(canonicalPath(p))
 			return typeof v === 'number' && v >= 0 ? v : 0
 		}
 
@@ -327,7 +355,7 @@
 			if (fresh.length === 0) return
 			statInFlight = true
 			statStartedAt = Date.now()
-			void fetch('/dsh-file-attachment/stat', {
+			void fetch(route('stat'), {
 				method: 'POST',
 				headers: { 'content-type': 'application/json' },
 				// root：官方 @ 补全插入的是工作区**相对**路径，宿主需要它来解析。
@@ -363,7 +391,7 @@
 					for (const p of Object.keys(v.sizes)) {
 						const size = v.sizes[p]
 						if (typeof size !== 'number' || size < 0) continue
-						refSizes.set(p, size)
+						refSizes.set(canonicalPath(p), size)
 						// 该路径若已有卡片且卡片还没有大小 → 补上并重渲染。
 						// **按规范键比对**：宿主回的 path 与卡片里存的 path
 						// 可能一个正斜杠一个反斜杠，精确比较会漏掉。
@@ -440,6 +468,11 @@
 			return react.createElement('span', {
 				title: tip,
 				onClick,
+				// 已发送的可点击引用：悬停出现**蓝色虚线下划线**（0.29.3）。
+				// 与输入框里「填入到输入框」用同一种视觉语言：虚线=可点，
+				// 用户不必为两处交互学两套暗示。
+				// 失效引用不挂这个类——它已经用删除线表示"不可用"，再叠一层会打架。
+				className: missing ? void 0 : 'dfa-chip-link',
 				// 让 chip 出现在 Tab 焦点序列里，键盘也能触发
 				role: 'button',
 				tabIndex: 0,
@@ -453,7 +486,10 @@
 					// 失效引用标灰 + 删除线：一眼看出这条链接已经断了，
 					// 而不是等点开/模型读取失败才发现。
 					color: missing ? 'var(--dsw-alias-label-tertiary, #8a8f98)' : 'var(--dsw-alias-state-business-primary)',
-					textDecoration: missing ? 'line-through' : 'none',
+					// 失效用删除线；正常态的装饰交给 .dfa-chip-link 的 CSS（悬停虚线）。
+					// 这里**不能**写 textDecoration:'none'——内联样式优先级高于类样式，
+					// 会把悬停时那条虚线一起压掉。
+					...(missing ? { textDecoration: 'line-through' } : {}),
 					fontWeight: missing ? 400 : 500,
 					opacity: missing ? 0.75 : 1,
 					cursor: missing ? 'not-allowed' : 'pointer',
@@ -504,6 +540,8 @@
 				}, '×'),
 			)
 		}
+
+	
 		// ---- 在系统中打开文件（已发出的 chip 可点击）----
 		//
 		// 走 dsh 官方的远程能力（与 @deepseek-ai/dsh-client-ui-open-in-app 同一套）。
@@ -593,6 +631,28 @@
 		 * @param {string} p 绝对路径
 		 * @returns {boolean} 是否成功把请求交给了侧边栏
 		 */
+		/**
+		 * 解析「当前应当用于构造资源地址」的会话 id。
+		 *
+		 * 两个来源各有盲区，必须按**可用性**而不是固定优先级来选：
+		 *   • chatSessionId —— 只有聊天区渲染过才有值。用户在输入框里点卡片时，
+		 *     若本会话还没渲染过任何消息，它就是空（或停留在上一个会话的值）。
+		 *   • bridge.sessionId —— 由输入框 FaBridge 写入。聊天区渲染可能早于
+		 *     输入框挂载，此时它是空。
+		 *
+		 * 旧实现写死「优先 chatSessionId」，于是**在输入框里点文本卡/附件卡**时
+		 * 可能拿不到正确会话（或拿到上一个会话），侧边栏就打不开对应文件。
+		 * 现在：谁能给出非空值就用谁，两者都有值时优先 bridge（因为它跟着
+		 * 当前输入框走，切换会话后刷新更及时）。
+		 *
+		 * @returns {string} 会话 id；都不可用时返回 ''
+		 */
+		function resolveSidebarSessionId() {
+			const fromBridge = typeof bridge.sessionId === 'string' ? bridge.sessionId : ''
+			if (fromBridge !== '') return fromBridge
+			return typeof chatSessionId === 'string' ? chatSessionId : ''
+		}
+
 		function openPathInSidebar(p) {
 			if (typeof p !== 'string' || p === '') return false
 			const ctx = chatCtxRef
@@ -600,9 +660,7 @@
 			let sidebar = null
 			try { sidebar = ctx.get('sidebarRight') } catch (err) { sidebar = null }
 			if (sidebar === null || sidebar === void 0 || typeof sidebar.openResource !== 'function') return false
-			// 会话 id 优先取 ChatNode 槽直接给的 props.sessionId，
-			// 退而求其次才是输入框桥（聊天区渲染可能早于输入框挂载）。
-			const sid = chatSessionId !== '' ? chatSessionId : bridge.sessionId
+			const sid = resolveSidebarSessionId()
 			if (typeof sid !== 'string' || sid === '') return false
 			try {
 				sidebar.openResource(fileResourceAddress(sid, currentWorkspaceRoot(sid), p))
@@ -623,11 +681,89 @@
 		 * @param {string} p 绝对路径
 		 * @param {'auto'|'system'|'reveal'} mode auto=侧边栏优先；system=强制系统程序；reveal=文件管理器定位
 		 */
+		// ---- 侧边栏打开的「排队等待」（0.29.4 用户要求）----
+		//
+		// 场景：刚启动 / 刚切到某个会话时点卡片。此刻 bridge.sessionId 还没写入、
+		// chatSessionId 也可能为空，于是构造不出 dsh-resource 地址，侧边栏打不开。
+		//
+		// 用户明确要求：**不提示失败、不回退到外部程序，而是排队等**。
+		// 所以这里把请求暂存，等会话就绪后自动补开一次。
+		//
+		// 唤醒策略与 tick 一致（订阅优先、轮询兜底）：
+		//   • 有 shell.state.subscribe → 订阅，一次会话就绪就触发
+		//   • 没有订阅能力 → 用 setInterval 轮询（200ms，最多 8 秒后放弃）
+		// 放弃时**静默**：用户只是点了一下卡片，弹错误反而更打扰。
+		//
+		// 只保留最近一次请求：用户连点多张卡片时，应当打开最后点的那一张，
+		// 而不是依次弹出好几张把侧边栏刷花。
+		let pendingOpen = null // { path, at }
+		let pendingOpenTimer = null
+		let pendingOpenUnsub = null
+		const PENDING_OPEN_MAX_MS = 8000
+
+		function clearPendingOpen() {
+			if (pendingOpenTimer !== null) { clearInterval(pendingOpenTimer); pendingOpenTimer = null }
+			if (typeof pendingOpenUnsub === 'function') { try { pendingOpenUnsub() } catch (err) { /* 忽略 */ } }
+			pendingOpenUnsub = null
+			pendingOpen = null
+		}
+
+		/** 尝试打开排队中的请求；成功则清队列。@returns {boolean} 是否已完成 */
+		function flushPendingOpen() {
+			const req = pendingOpen
+			if (req === null) return true
+			if (Date.now() - req.at > PENDING_OPEN_MAX_MS) { clearPendingOpen(); return true }
+			if (resolveSidebarSessionId() === '') return false
+			const ok = openPathInSidebar(req.path)
+			if (ok) clearPendingOpen()
+			return ok
+		}
+
+		function queueOpen(p) {
+			// 先清掉上一次排队与它的唤醒器，避免堆叠
+			if (pendingOpenTimer !== null) { clearInterval(pendingOpenTimer); pendingOpenTimer = null }
+			if (typeof pendingOpenUnsub === 'function') { try { pendingOpenUnsub() } catch (err) { /* 忽略 */ } pendingOpenUnsub = null }
+			pendingOpen = { path: p, at: Date.now() }
+
+			// 优先订阅：会话就绪那一刻就触发（比轮询快、也不会白跑）
+			let subscribed = false
+			try {
+				const st = bridge.shell === null ? null : bridge.shell.state
+				if (st !== null && st !== void 0 && typeof st.subscribe === 'function') {
+					pendingOpenUnsub = st.subscribe(() => { flushPendingOpen() })
+					subscribed = true
+				}
+			} catch (err) { pendingOpenUnsub = null }
+			// 兜底轮询：订阅不可用、或订阅后迟迟没有事件时，仍能补上
+			pendingOpenTimer = setInterval(() => {
+				if (flushPendingOpen()) return
+			}, 200)
+		}
+
+		/**
+		 * 侧边栏能力是否**根本不可用**（与「暂时没就绪」区分开）。
+		 *
+		 * 这两个失败原因必须分开处理：
+		 *   • 会话 id 还没写入 → 等待即可恢复（排队）
+		 *   • 宿主没有 sidebarRight 服务 → 永远等不到（排队就是空转）
+		 * 分不清就会陷入「点了没反应，也没有任何提示」的死角。
+		 */
+		function sidebarUnavailable() {
+			const ctx = chatCtxRef
+			if (ctx === null || ctx === void 0 || typeof ctx.get !== 'function') return true
+			let sidebar = null
+			try { sidebar = ctx.get('sidebarRight') } catch (err) { sidebar = null }
+			return !(sidebar !== null && sidebar !== void 0 && typeof sidebar.openResource === 'function')
+		}
+
 		function openRefTarget(p, mode) {
 			if (typeof p !== 'string' || p === '') return
 			if (mode === 'reveal') { void openPathInSystem(p, 'reveal'); return }
 			if (mode === 'system') { void openPathInSystem(p, 'open'); return }
 			if (openPathInSidebar(p)) return
+			// 侧边栏能力存在、只是会话还没就绪 → **排队等，不提示、不回退**
+			if (!sidebarUnavailable()) { queueOpen(p); return }
+			// 宿主确实没有侧边栏能力 → 排队没有意义，按原降级链走
 			void openPathInSystem(p, 'open')
 		}
 

@@ -19,7 +19,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFile, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
 
 const SOURCE = new URL('../lib/index.js', import.meta.url)
 
@@ -126,7 +126,10 @@ await check('同内容 + 同文件名 → 复用同一路径', async () => {
   assert.equal(r1.deduped, false)
   assert.equal(r2.deduped, true)
   assert.equal(r1.path, r2.path)
-  const sub = join(A, api.ATTACHMENT_DIR, new Date().toISOString().slice(0, 10))
+  // 日期目录从**返回的路径**取，不在这里重抄实现里的日期算法：
+  // stamp() 已从 UTC 改为本地时区（0.29.0），测试若继续写死 toISOString()
+  // 就会在东八区跨零点时假红。只断言「落盘结果」，不绑定「怎么算日期」。
+  const sub = dirname(r1.path)
   const files = await readdir(sub)
   assert.deepEqual(files, ['note.txt'], '不应产生 note-1.txt，实际：' + files.join(','))
 })
@@ -168,7 +171,7 @@ await check('release 传 refs>0 → 保留原文件；refs=0 → 真删除', asy
 
 await check('回收要释放空间：release 后目录里不再有该文件', async () => {
   const r = await api.handleSave(A, { name: 'space.txt', data: b64('占空间的内容') })
-  const sub = join(A, api.ATTACHMENT_DIR, new Date().toISOString().slice(0, 10))
+  const sub = dirname(r.path)
   assert.ok((await readdir(sub)).includes('space.txt'), '保存后应当存在')
   await api.handleRelease(A, r.path, { refs: 0 })
   const left = await readdir(sub)

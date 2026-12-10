@@ -34,10 +34,37 @@
 			+ '.dfa-card:hover .dfa-name,.dfa-card:focus-within .dfa-name{padding-right:18px}'
 			// 图标缺失时的备选徽标：透明背景 + 淡蓝色扩展名文字；
 			// 系统深色模式下换成另一种蓝，保证深底上仍有对比度。
-			// 文本卡片：可点击注入内容，悬停给反馈；操作提示用主题蓝强调。
+			// 文本卡片：点整卡看正文；「填入到输入框」是次要操作，
+			// 悬停才出现**蓝色虚线下划线**，明确表达"这里可以点"。
 			+ '.dfa-text-card{cursor:pointer}'
 			+ '.dfa-text-card:hover{background:var(--dsw-alias-interactive-bg-hover,#2631480f)}'
 			+ '.dfa-meta-action{color:var(--dsw-alias-state-business-primary,#4d6bfe)}'
+			// 可点击提示：默认无装饰，悬停时下划线由虚线绘制。
+			// text-underline-offset 让它离文字有一点呼吸，不贴住笔画。
+			//
+			// **align-self:flex-start 是点击范围的关键（0.29.5 修）。**
+			// 父级 .dfa-body 是 column 方向的 flex 容器，子项默认
+			// align-items:stretch，于是这一行会被**拉满整行宽度**——
+			// 用户把鼠标放在卡片最右侧、明明没有任何文字，却仍落在
+			// 可点击区域内，点下去会触发「填入输入框」，
+			// 与他以为的「点卡片看文件」相互冲突。
+			// 改成按内容宽度收缩后，可点击区域就等于文字本身（含一点内边距）。
+			+ '.dfa-action-link{align-self:flex-start;cursor:pointer;text-decoration:none;text-underline-offset:3px}'
+			+ '.dfa-action-link:hover,.dfa-action-link:focus-visible{'
+			+ 'text-decoration:underline;text-decoration-style:dashed;'
+			+ 'text-decoration-color:var(--dsw-alias-state-business-primary,#4d6bfe);'
+			+ 'text-decoration-thickness:1px}'
+			// 命中区域不额外扩大：只保留文字自身的框。
+			// 之前 stretch 让它横向吃掉整行，视觉上"没字也能点"，是唯一的歧义来源。
+			// 保留 2px 上下内边距，让细字也有可点的余量，但不左右扩张。
+			+ '.dfa-text-card .dfa-action-link{padding:2px 0;margin:0;max-width:100%}'
+			// 已发送 chip 上的可点击引用：同样用蓝色虚线表达可点，
+			// 与「填入到输入框」保持同一种视觉语言，用户不必学两套。
+			+ '.dfa-chip-link{cursor:pointer;text-decoration:none;text-underline-offset:3px}'
+			+ '.dfa-chip-link:hover,.dfa-chip-link:focus-visible{'
+			+ 'text-decoration:underline;text-decoration-style:dashed;'
+			+ 'text-decoration-color:var(--dsw-alias-state-business-primary,#4d6bfe);'
+			+ 'text-decoration-thickness:1px}'
 			+ '.dfa-fallback{color:var(--dfa-fallback-fg,#4a86e8)}'
 			+ '@media (prefers-color-scheme:dark){.dfa-fallback{color:var(--dfa-fallback-fg-dark,#5b9bf8)}}'
 			// ---- 上传中「临时接管」（0.28.0 重做）----
