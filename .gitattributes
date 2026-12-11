@@ -1,0 +1,10 @@
+# 生成产物用 LF 固定行尾。
+#
+# 背景：lib/client.js 由 tools/build-client.mjs 用 node:fs 写出，内容是 LF。
+# 但 Windows 上 core.autocrlf=true 会让 checkout 期望 CRLF，于是每次构建后
+# 该文件都变成 stat-dirty（git diff 为空，git status 却显示 M）。
+# 后果不只是碍眼：CI 里那条「构建后 lib/ 必须无变化」的校验会被这个假变化干扰，
+# 而且下一位接手者会以为产物没提交。
+#
+# 只对这一个文件生效，不动仓库其他文件的行尾策略。
+lib/client.js text eol=lf
