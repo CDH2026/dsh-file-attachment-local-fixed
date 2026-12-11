@@ -83,6 +83,21 @@ DSH 是一个 Electron 桌面 AI 助手。它本身支持拖文件进来，但�
 | DSH 应用包 | `D:/Program Files/dsh/resources/app.asar`（**注意路径，不是 `D:/dsh/`**） |
 | 当前工作区 | `C:\Users\user\.dsh\dsh-temptask\2026-12-05-13-15-17` |
 
+**这台机器连 GitHub 的正确姿势（2026-12-11 实测，别浪费一轮去试错）**：
+
+- `git@github.com`（22 端口）**不通**，`git fetch` 会静默挂住（不是报错，是干等）。
+- SSH 走 **443** 可用：`ssh -p 443 -T git@ssh.github.com` 能认证成功；
+  拉取小分支很快（main 秒级完成）。
+- HTTPS 走本机代理 `http://127.0.0.1:7810` 可用，但必须绕开证书吊销检查：
+  `git -c http.sslBackend=schannel -c http.schannelCheckRevoke=false <cmd>`。
+  不加这两个参数会直接 `error: 502`。
+- **带宽很差（实测 15–20 KiB/s）**，所以 `explore` 分支那 ~39 MB 二进制
+  是拿 `--filter=blob:none` 拉下来的：引用、提交历史、文件清单都在本地，
+  具体文件内容**按需下载**。仓库里因此多了一条配置：
+  `remote.https://…promisor = true` / `partialclonefilter = blob:none`。
+  想看 explore 里某个文件会触发一次慢速下载（几 KB 文件也就几秒），
+  批量 checkout 整棵 explore 树会很难受 —— 别在弱网下 `git checkout explore`。
+
 ### 1.2 当前状态
 
 | 项 | 值 |
@@ -566,6 +581,18 @@ Get-ChildItem tools/test-*.mjs | ForEach-Object { node $_.FullName }
   （release 之后索引不再指向该路径）覆盖。
 - **P2-4 配置写无原子写（无 tmp+rename）** —— 部分覆盖。`test-config-normalize`
   只断言"写入后读回一致"，**没有**断言原子性；原子性要等修复时再补。
+- **P2-1 空 catch 吞错（05 16 处 / 06 30 处 / 08 18 处）** —— 未覆盖，也**不适合**
+  用测试断言：这是"该记日志还是该静默"的语义分级问题，不是行为问题。
+  落地方式是修复时逐处加分级 + 审计埋点，再由 `test-audit-pipeline` 覆盖埋点契约。
+- **P2-2 宿主 API 调用散落、降级全静默** —— 未覆盖。属结构重构，改完才有
+  可断言的对象（capability 层统一出口），现在写测试只会把散落现状固化下来。
+- **P2-3 已知抽象债**（`syncReferencedCards` 反推、shadow 官方渲染器、
+  三处"还有没有人用"、`knownRefSize` 声明顺序） —— 未覆盖。前两项要动本体；
+  `knownRefSize` 的顺序依赖已由 `test-reference-boundary` 间接兜住（漏声明会红）。
+- **P3-1 主题包 3.8MB 打进包目录 / P3-2 大目录批量 `/stat` 节流** —— 未覆盖。
+  属体积与流量优化，需要真实会话采样才有意义。
+- **P3-3 死代码**（`refCounts`、`uploadBusy`、注释掉的版本路由） —— 无测试也无所谓，
+  删除属安全操作，但本轮"不改本体"，留待下一轮。
 - **P2-5 schemastery 方法链守闸** —— 已覆盖（`test-host-schema`）。
 - **P3-5 测试缺口**中已补上的两项：配置损坏恢复（`test-config-normalize`
   的损坏 JSON 回退默认）、路由拒绝路径（405/400/路径越界，部分由
