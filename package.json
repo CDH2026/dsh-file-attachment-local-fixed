@@ -1,6 +1,6 @@
 {
   "name": "dsh-file-attachment-local-fixed",
-  "version": "0.29.5",
+  "version": "0.30.0",
   "description": "DeepSeek Harness 文件附件插件：拖拽/粘贴/上传任意多文件（不限扩展名），图片与文档落盘到 .dsh-file-attachment 并以 @绝对路径 引用；附件条与文件卡复刻官方样式，缩略图/图标主题/失效标记/孤儿回收；桌面端支持零拷贝引用原路径；非多模态模型下图片可走可配置 VLM 识图回填中文描述；支持 PC 与移动端浏览器。含上游 settings.register 缺失启动报错、webServer 路由不随 fiber 释放导致重复路由启用失败两项缺陷修复，以及子系统独立降级加固。",
   "keywords": [
     "dsh",
