@@ -48,4 +48,4 @@ ADR-0002-包名三处同步的强约束.md
 | [ADR-0005](ADR-0005-src构建期拼接为单一产物.md) | `src/` 构建期拼接为 `lib/client.js` | accepted |
 | [ADR-0006](ADR-0006-VLM识图回填的降级路径.md) | VLM 识图回填的降级路径 | accepted |
 | [ADR-0007](ADR-0007-路由用ctx.effect释放.md) | webServer 路由用 `ctx.effect()` 释放 | accepted |
-| [ADR-0008](ADR-0008-删除边界与信任围栏.md) | 删除边界与路由信任围栏 | proposed |
+| [ADR-0008](ADR-0008-删除边界与信任围栏.md) | 删除边界与路由信任围栏 | accepted |
