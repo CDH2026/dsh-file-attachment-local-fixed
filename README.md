@@ -1,15 +1,25 @@
 # dsh-file-attachment-local-fixed
 
+[![CI](https://github.com/CDH2026/dsh-file-attachment-local-fixed/actions/workflows/ci.yml/badge.svg)](https://github.com/CDH2026/dsh-file-attachment-local-fixed/actions/workflows/ci.yml)
+
 **DeepSeek Harness（DSH）文件附件插件**：拖入 / `Ctrl+V` 粘贴 / 📎 按钮上传任意文件（不限扩展名、支持多文件），
 图片与文档统一落盘到 `.dsh-file-attachment/` 并以 `@绝对路径` 引用发送；输入框附件条与聊天区附件卡复刻官方样式，
 图片内联缩略图、聊天区可点击放大；非多模态模型下图片可走可配置的 VLM 识图回填中文描述。
 
-基于上游 [`@wszhoho/dsh-file-attachment`](https://github.com/wszhoho/dsh-file-attachment) 0.6.2 做本地修复与功能扩展，
-当前版本 **0.29.5**，18 套测试全绿。
+当前版本 **0.29.5**。测试与构建由 CI 门禁，本地一条命令复现：
+
+```sh
+npm run gate     # build + 全部 16 套回归测试，失败即非 0 退出
+```
 
 > [!NOTE]
-> 实验分支（`experiment/polling-to-subscription`）的探索性工作已收敛到可发布状态并合入 `main`；
+> 本仓库已从"上游本地修复分支"转为**独立 fork**（见 [ADR-0001](docs/adr/ADR-0001-从本地修复转为独立-fork.md)）。
+> `experiment/polling-to-subscription` 的探索性工作已合入 `main`；
 > 文件夹支持、Markdown 渲染等能力仍在规划/设计阶段（见文末「未实现 / 进行中」）。
+
+> [!TIP]
+> **接手本项目请先读 [`HANDOFF.md`](HANDOFF.md)**，文档总索引见 [`docs/README.md`](docs/README.md)，
+> 架构决策见 [`docs/adr/`](docs/adr/README.md)。
 
 ## 功能一览
 
@@ -76,12 +86,18 @@ dsh plugin --profile <profile> add <本目录绝对路径>
 ```
 lib/
   index.js            宿主半（Node ESM）：HTTP 路由、文件落盘、VLM
-  client.js           客户端半（浏览器），由 src/ 模块拼接而成
+  client.js           客户端半（浏览器），由 src/ 模块拼接而成（**产物，勿手改**）
   icon-adapters.js    图标适配器
 src/                  客户端源码（按职责拆分，构建期拼回 client.js）
 themes/               三套图标主题数据（catalog / material / vscode / seti）
-tools/                构建脚本与 18 套回归测试
-HANDOFF.md / HANDOFF2.md / HANDOFF3.md   历史接手文档（以 HANDOFF3 为准）
+tools/                构建脚本与 16 套回归测试（tools/test-all.mjs 是总入口）
+.github/workflows/    CI 门禁（跑 npm run gate）
+docs/
+  README.md           文档总索引
+  adr/                架构决策记录（为什么这么做）
+  design/             设计稿与审查报告（文件夹/索引/Markdown）
+  archive/            历史接手文档（不要据此改代码）
+HANDOFF.md            唯一的接手入口
 ChangeLog.md          从首个提交起的完整变更记录
 ```
 
@@ -100,7 +116,7 @@ ChangeLog.md          从首个提交起的完整变更记录
 
 - **文件夹支持**：`indexd` 索引引擎接入、渐进索引根、文件夹卡、模型投影紧凑表达、智能寻回（设计已定，未实现）。
 - **Markdown 渲染**：聊天区当前为手工节点渲染，Markdown 解析/渲染尚未实施。
-- **结构性债与其他**：见 `HANDOFF3.md` §11；含音视频播放、上传队列 + 暂停、原文件移动后自动重定位等。
+- **结构性债与其他**：见 [`HANDOFF.md`](HANDOFF.md) §11；含音视频播放、上传队列 + 暂停、原文件移动后自动重定位等。
 
 ## 版本与变更
 
@@ -110,13 +126,26 @@ ChangeLog.md          从首个提交起的完整变更记录
 ## package 改名说明
 
 包名由 `@wszhoho/dsh-file-attachment` 改为 `dsh-file-attachment-local-fixed`，
-原因：上游包名与 npm scope 归 `wszhoho` 所有，不能冒用发布。改名连带同步三处（勿单独修改）：
+原因：上游包名与 npm scope 归 `wszhoho` 所有，不能冒用发布。改名连带同步三处（**勿单独修改**，
+见 [ADR-0002](docs/adr/ADR-0002-包名三处同步的强约束.md)）：
 
 - `package.json` → `name`
 - `cordis.patch.yml` → `insert[].name`（loader 按此名从 profile 的 `node_modules` 解析）
 - `lib/client.js` → `window.__ModuleLoader__.load({ id })`
 
 `lib/index.js` 导出的 `name = 'dsh-file-attachment'` 保持原值，它是插件实例标识而非包名。
+
+## 上游
+
+本项目起源于 [`@wszhoho/dsh-file-attachment`](https://github.com/wszhoho/dsh-file-attachment) **0.6.2**
+的本地修复，现已发展为**独立 fork**（见 [ADR-0001](docs/adr/ADR-0001-从本地修复转为独立-fork.md)）：
+不再向上游回并，上游 issue 与 PR 也不在此跟踪。
+
+保留了上游的两项修复作为起点：
+1. `settings.register` 缺失导致的启动报错；
+2. `webServer` 路由不随 fiber 释放导致的 `duplicate prefix route` 启用失败。
+
+上游的后续变更**不会自动流入**，需要主动关注其 CHANGELOG 并评估是否值得移植。
 
 ## 许可
 

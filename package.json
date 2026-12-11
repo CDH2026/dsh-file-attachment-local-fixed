@@ -36,11 +36,11 @@
     "type": "git",
     "url": "git+https://github.com/CDH2026/dsh-file-attachment-local-fixed.git"
   },
-  "homepage": "https://github.com/wszhoho/dsh-file-attachment#readme",
+  "homepage": "https://github.com/CDH2026/dsh-file-attachment-local-fixed#readme",
   "bugs": {
-    "url": "https://github.com/wszhoho/dsh-file-attachment/issues"
+    "url": "https://github.com/CDH2026/dsh-file-attachment-local-fixed/issues"
   },
-  "author": "wszhoho",
+  "author": "CDH2026",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -63,6 +63,12 @@
     "themes",
     "cordis.patch.yml"
   ],
+  "scripts": {
+    "build": "node tools/build-client.mjs",
+    "build:themes": "node tools/build-themes.mjs",
+    "test": "node tools/test-all.mjs",
+    "gate": "npm run build && npm test"
+  },
   "engines": {
     "node": ">=18"
   },

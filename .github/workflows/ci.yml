@@ -1,0 +1,54 @@
+name: CI
+
+# 为什么存在：在此之前 "16 套测试全绿" 只是一句自述 —— package.json 没有 scripts，
+# 也没有 workflows。接手的 agent 无法机器验证任何断言，只能相信文字。
+# 这个 workflow 把那句话变成一个真实的 badge。
+#
+# 跑的是和本地完全相同的一条命令：npm run gate（build + test-all）。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  # 同一分支的旧运行让位给新运行，避免堆积。
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: gate (node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 18 是 engines 下限，22 是当前 LTS。
+        node: ['18', '22']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # 不用 npm ci：本仓库没有 lockfile，也没有构建期依赖
+      # （build-client.mjs 只用 node:fs / node:path）。
+      # schemastery 是 peerDependency，test-host-schema 会自己处理它缺失的情况。
+
+      - name: Build + test
+        run: npm run gate
+
+      - name: Verify artifact is reproducible
+        # 构建后 lib/client.js 必须与仓库里提交的一致 —— 否则说明产物没跟着源码更新，
+        # 这是本项目历史上出现过的问题（改了 src/ 忘了 rebuild，测试跑的是旧产物）。
+        run: |
+          if [ -n "$(git status --porcelain lib/)" ]; then
+            echo "::error::lib/ 在构建后发生变化 —— 请本地运行 npm run build 并提交产物"
+            git status --porcelain lib/
+            git --no-pager diff --stat lib/
+            exit 1
+          fi
+          echo "产物与提交一致"
