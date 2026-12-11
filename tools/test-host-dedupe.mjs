@@ -38,10 +38,8 @@ const NEEDED = [
   'function isCancelled(',
   'const reserveChains',
   'const saveIndex',
-  'const refCounts',
   'function contentHash(',
   'function indexKey(',
-  'function retainPath(',
   'function dropIndexForPath(',
   'async function handleRelease(',
   'async function handleSave(',
@@ -84,7 +82,7 @@ const osMod = await import('node:os')
 const factory = new Function(
   'createHash', 'access', 'mkdir', 'readFile', 'stat', 'unlink', 'writeFile',
   'join', 'resolve', 'sep', 'basename', 'audit',
-  body + '\nreturn { handleSave, handleRelease, ATTACHMENT_DIR, saveIndex, refCounts, handleReserve, handleFill, handlePendingState }',
+  body + '\nreturn { handleSave, handleRelease, ATTACHMENT_DIR, saveIndex, handleReserve, handleFill, handlePendingState }',
 )
 const api = factory(
   (await import('node:crypto')).createHash,
