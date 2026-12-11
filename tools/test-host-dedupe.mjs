@@ -17,7 +17,7 @@
 //   6. 索引指向的文件被手工删除后，再次保存能自愈
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { readFile, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { readFile, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 
@@ -31,6 +31,7 @@ const NEEDED = [
   'const BAD_CHARS',
   'function stamp(',
   'async function fileExists(',
+  'async function realpathOrNull(',
   'function decodeBase64(',
   'function cleanName(',
   'const cancelledPaths',
@@ -82,7 +83,7 @@ const fsPromises = await import('node:fs/promises')
 const pathMod = await import('node:path')
 const osMod = await import('node:os')
 const factory = new Function(
-  'createHash', 'access', 'mkdir', 'readFile', 'stat', 'unlink', 'writeFile',
+  'createHash', 'access', 'mkdir', 'readFile', 'stat', 'unlink', 'writeFile', 'realpath',
   'join', 'resolve', 'sep', 'basename', 'audit',
   body + '\nreturn { handleSave, handleRelease, ATTACHMENT_DIR, saveIndex, handleReserve, handleFill, handlePendingState, sweepIndex, maybeSweepIndex }',
 )
@@ -94,6 +95,7 @@ const api = factory(
   fsPromises.stat,
   fsPromises.unlink,
   fsPromises.writeFile,
+  fsPromises.realpath,
   pathMod.join,
   pathMod.resolve,
   pathMod.sep,
@@ -335,6 +337,70 @@ await check('maybeSweepIndex 按间隔节流，不每次都扫', async () => {
   const second = await api.maybeSweepIndex()
   assert.equal(second, 0, '间隔未到应跳过')
   assert.equal(api.maybeSweepIndex.lastAt, lastAfterFirst, '跳过时不该更新时间戳')
+})
+
+// ---------- P0-2：删除边界的 realpath 归一 ----------
+await check('realpath：正常文件（无链接）照旧删除', async () => {
+  const r = await api.handleSave(A, { name: 'plain-del.txt', data: b64('plain-del') })
+  const out = await api.handleRelease(A, r.path, { refs: 0 })
+  assert.equal(out.removed, true, '正常文件应被删除')
+})
+
+await check('realpath：符号链接指向附件目录外 → 拒删', async () => {
+  // 在附件目录里建一个 junction 指向工作区外的目录，再往里放一个普通文件，
+  // 然后尝试用"附件目录内"的路径删它。
+  // 注意：junction 在 Windows 上创建目录链接不需要管理员权限（文件符号链接才需要）。
+  const outside = join(dirname(A), 'outside-dir')
+  await mkdir(outside, { recursive: true })
+  const victim = join(outside, 'victim.txt')
+  await writeFile(victim, 'must survive', 'utf8')
+
+  const attDir = join(A, api.ATTACHMENT_DIR)
+  await mkdir(attDir, { recursive: true })
+  const linkPath = join(attDir, 'escape-link')
+  let linked = false
+  try {
+    await symlink(outside, linkPath, 'junction')
+    linked = true
+  } catch (err) {
+    // 无权限创建链接时跳过（不能让测试因环境失败而假红）
+    console.log('SKIP  符号链接需要权限，本环境跳过：' + (err && err.code))
+  }
+  if (!linked) return
+
+  const escapedPath = join(linkPath, 'victim.txt')
+  // 词法上它确实在附件目录内 —— 旧实现会放行
+  const out = await api.handleRelease(A, escapedPath, { refs: 0 })
+  assert.equal(out.removed, false, '指向目录外的链接必须拒删')
+  assert.ok(/符号链接|realpath/.test(String(out.reason)), '拒绝原因应说明是链接问题，实际: ' + out.reason)
+  // 目标文件必须还在
+  const stillThere = await fsPromises.access(victim).then(() => true, () => false)
+  assert.equal(stillThere, true, '目录外的目标文件绝不能被删')
+})
+
+await check('realpath：链接指向附件目录内 → 允许处理', async () => {
+  const attDir = join(A, api.ATTACHMENT_DIR)
+  const innerDir = join(attDir, 'inner-target')
+  await mkdir(innerDir, { recursive: true })
+  const innerFile = join(innerDir, 'inner.txt')
+  await writeFile(innerFile, 'inner', 'utf8')
+  const linkPath = join(attDir, 'inner-link')
+  let linked = false
+  try { await symlink(innerDir, linkPath, 'junction'); linked = true } catch (err) { /* 跳过 */ }
+  if (!linked) { console.log('SKIP  符号链接需要权限，本环境跳过'); return }
+  // 通过链接访问附件目录内的文件 → realpath 仍在 base 内，应放行
+  const viaLink = join(linkPath, 'inner.txt')
+  const out = await api.handleRelease(A, viaLink, { refs: 0 })
+  assert.equal(out.removed, true, '目录内链接应放行，实际 reason: ' + out.reason)
+})
+
+await check('realpath：目标不存在时返回"文件已不存在"，不抛错', async () => {
+  const attDir = join(A, api.ATTACHMENT_DIR)
+  await mkdir(attDir, { recursive: true })
+  const ghost = join(attDir, 'never-existed.txt')
+  const out = await api.handleRelease(A, ghost, { refs: 0 })
+  assert.equal(out.removed, false)
+  assert.ok(/不存在/.test(String(out.reason)), '应说明文件不存在，实际: ' + out.reason)
 })
 
 for (const dir of roots) await rm(dir, { recursive: true, force: true })
