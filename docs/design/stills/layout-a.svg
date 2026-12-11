@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="620" height="292" viewBox="0 0 620 292">
+<defs>
+  <linearGradient id="thumb" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#8ab4f8"/><stop offset="1" stop-color="#c58af9"/>
+  </linearGradient>
+  <style>
+    .bg{fill:#101317}
+    .card{fill:#1c2028;stroke:#3a4150;stroke-width:1}
+    .label{fill:#8b93a1;font:11px ui-monospace,Consolas,monospace}
+    .label2{fill:#5f6773;font:10px ui-monospace,Consolas,monospace}
+    .box{fill:none;stroke:#4d6bfe;stroke-width:1.5}
+    .boxdash{fill:none;stroke:#5f6773;stroke-width:1;stroke-dasharray:3 3}
+    .check{fill:#4d6bfe}
+    .checkb{fill:none;stroke:#5f6773;stroke-width:1.5}
+    .tick{stroke:#fff;stroke-width:2;fill:none;stroke-linecap:round;stroke-linejoin:round}
+    .txt{fill:#d5dae3;font:12px ui-monospace,Consolas,monospace}
+    .dim{fill:#6b7280;font:10px ui-monospace,Consolas,monospace}
+  </style>
+</defs>
+<rect class="bg" width="620" height="292"/>
+
+  <text class="label" x="24" y="14">A · 勾选框放卡片外侧（宽度不变）</text>
+  
+  <rect class="card" x="24" y="28" width="64" height="64" rx="12"/>
+  <rect x="28" y="32" width="56" height="56" rx="8" fill="url(#thumb)"/>
+  <rect class="check" x="94" y="52" width="16" height="16" rx="4"/>
+  <path class="tick" d="M98 60 l3 3 l5 -6"/>
+  
+  <rect class="card" x="154" y="28" width="240" height="64" rx="12"/>
+  <circle cx="176" cy="60" r="10" fill="#4d6bfe" opacity="0.85"/>
+  <text class="txt" x="196" y="56">a.js</text>
+  <text class="dim" x="196" y="72">12.4 KB</text>
+  <rect class="check" x="400" y="52" width="16" height="16" rx="4"/>
+  <path class="tick" d="M404 60 l3 3 l5 -6"/>
+  
+  <rect class="card" x="24" y="124" width="64" height="64" rx="12"/>
+  <rect x="28" y="128" width="56" height="56" rx="8" fill="url(#thumb)"/>
+  <rect class="checkb" x="94" y="148" width="16" height="16" rx="4"/>
+  
+  
+  <rect class="card" x="154" y="124" width="240" height="64" rx="12"/>
+  <circle cx="176" cy="156" r="10" fill="#4d6bfe" opacity="0.85"/>
+  <text class="txt" x="196" y="152">a.js</text>
+  <text class="dim" x="196" y="168">12.4 KB</text>
+  <rect class="check" x="400" y="148" width="16" height="16" rx="4"/>
+  <path class="tick" d="M404 156 l3 3 l5 -6"/>
+  <text class="label2" x="24" y="278">勾选框游离在卡片外，图片卡会像“一个方块 + 一个孤立的勾”</text>
+</svg>

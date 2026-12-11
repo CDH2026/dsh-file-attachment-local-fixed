@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="326" viewBox="0 0 660 326">
+<defs>
+  <linearGradient id="thumb" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#8ab4f8"/><stop offset="1" stop-color="#c58af9"/>
+  </linearGradient>
+  <style>
+    .bg{fill:#101317}
+    .card{fill:#1c2028;stroke:#3a4150;stroke-width:1}
+    .label{fill:#8b93a1;font:11px ui-monospace,Consolas,monospace}
+    .label2{fill:#5f6773;font:10px ui-monospace,Consolas,monospace}
+    .box{fill:none;stroke:#4d6bfe;stroke-width:1.5}
+    .boxdash{fill:none;stroke:#5f6773;stroke-width:1;stroke-dasharray:3 3}
+    .check{fill:#4d6bfe}
+    .checkb{fill:none;stroke:#5f6773;stroke-width:1.5}
+    .tick{stroke:#fff;stroke-width:2;fill:none;stroke-linecap:round;stroke-linejoin:round}
+    .txt{fill:#d5dae3;font:12px ui-monospace,Consolas,monospace}
+    .dim{fill:#6b7280;font:10px ui-monospace,Consolas,monospace}
+  </style>
+</defs>
+<rect class="bg" width="660" height="326"/>
+
+  <text class="label" x="24" y="36">① 只留勾选框（空）+ 整体变暗 —— 最干净</text><rect class="card" x="32" y="44" width="92" height="64" rx="12"/><rect x="36" y="48" width="56" height="56" rx="8" fill="url(#thumb)"/><rect class="checkb" x="98" y="68" width="16" height="16" rx="4"/><rect class="card" x="140" y="44" width="240" height="64" rx="12" opacity="0.5"/><circle cx="162" cy="76" r="10" fill="#4a5160"/><text class="txt" x="182" y="72"  fill="#6b7280">a.js</text><text class="dim" x="182" y="90" style="fill:#4a5160;font-size:10px">12.4 KB</text><rect class="checkb" x="382" y="68" width="16" height="16" rx="4"/>
+  <text class="label" x="24" y="122">② 勾选框 + 文件名删除线</text><rect class="card" x="32" y="130" width="92" height="64" rx="12"/><rect x="36" y="134" width="56" height="56" rx="8" fill="url(#thumb)"/><rect x="36" y="134" width="56" height="56" rx="8" fill="#101317" opacity="0.55"/><text class="dim" x="42" y="166" style="fill:#c9ced8;font-size:11px">不选</text><rect class="checkb" x="98" y="154" width="16" height="16" rx="4"/><rect class="card" x="140" y="130" width="240" height="64" rx="12" /><circle cx="162" cy="162" r="10" fill="#4a5160"/><text class="txt" x="182" y="158" text-decoration="line-through" fill="#6b7280" >a.js</text><text class="dim" x="182" y="176" style="fill:#6b7280;font-size:10px">12.4 KB</text><rect class="checkb" x="382" y="154" width="16" height="16" rx="4"/>
+  <text class="label" x="24" y="208">③ 勾选框 + 删除线 + 灰色“不选”文字（三重表达）</text><rect class="card" x="32" y="216" width="92" height="64" rx="12"/><rect x="36" y="220" width="56" height="56" rx="8" fill="url(#thumb)"/><rect x="36" y="220" width="56" height="56" rx="8" fill="#101317" opacity="0.55"/><text class="dim" x="42" y="252" style="fill:#c9ced8;font-size:11px">不选</text><rect class="checkb" x="98" y="240" width="16" height="16" rx="4"/><rect class="card" x="140" y="216" width="240" height="64" rx="12" /><circle cx="162" cy="248" r="10" fill="#4a5160"/><text class="txt" x="182" y="244"  >a.js</text><text class="dim" x="182" y="262" style="fill:#6b7280;font-size:10px">不选</text><rect class="checkb" x="382" y="240" width="16" height="16" rx="4"/>
+  <text class="label2" x="24" y="318">灰色 = 未选；勾选框本身已经表达“要/不要”</text>
+</svg>

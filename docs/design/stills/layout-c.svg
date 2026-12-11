@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="620" height="292" viewBox="0 0 620 292">
+<defs>
+  <linearGradient id="thumb" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#8ab4f8"/><stop offset="1" stop-color="#c58af9"/>
+  </linearGradient>
+  <style>
+    .bg{fill:#101317}
+    .card{fill:#1c2028;stroke:#3a4150;stroke-width:1}
+    .label{fill:#8b93a1;font:11px ui-monospace,Consolas,monospace}
+    .label2{fill:#5f6773;font:10px ui-monospace,Consolas,monospace}
+    .box{fill:none;stroke:#4d6bfe;stroke-width:1.5}
+    .boxdash{fill:none;stroke:#5f6773;stroke-width:1;stroke-dasharray:3 3}
+    .check{fill:#4d6bfe}
+    .checkb{fill:none;stroke:#5f6773;stroke-width:1.5}
+    .tick{stroke:#fff;stroke-width:2;fill:none;stroke-linecap:round;stroke-linejoin:round}
+    .txt{fill:#d5dae3;font:12px ui-monospace,Consolas,monospace}
+    .dim{fill:#6b7280;font:10px ui-monospace,Consolas,monospace}
+  </style>
+</defs>
+<rect class="bg" width="620" height="292"/>
+
+  <text class="label" x="24" y="14">C · 卡片加宽，右侧勾选框列（推荐）</text>
+  
+  <rect class="card" x="24" y="28" width="92" height="64" rx="12"/>
+  <rect x="28" y="32" width="56" height="56" rx="8" fill="url(#thumb)"/>
+  <rect class="check" x="90" y="52" width="16" height="16" rx="4"/>
+  <path class="tick" d="M94 60 l3 3 l5 -6"/>
+  <text class="label2" x="120" y="64">84px</text>
+  
+  <rect class="card" x="24" y="124" width="268" height="64" rx="12" opacity="0.5"/>
+  <circle cx="46" cy="156" r="10" fill="#4a5160" opacity="0.85"/>
+  <text class="txt" x="66" y="152" opacity="0.6">a.js</text>
+  <text class="dim" x="66" y="168">12.4 KB</text>
+  <rect class="check" x="266" y="148" width="16" height="16" rx="4"/>
+  <path class="tick" d="M270 156 l3 3 l5 -6"/>
+  <text class="label2" x="296" y="160">260px（未选态：整体变暗）</text>
+  <text class="label2" x="24" y="278">勾选框占独立 20px 列，与缩略图零重叠；点击区不穿透卡片</text>
+</svg>
