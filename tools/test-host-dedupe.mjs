@@ -41,6 +41,8 @@ const NEEDED = [
   'function contentHash(',
   'function indexKey(',
   'function dropIndexForPath(',
+  'async function sweepIndex(',
+  'async function maybeSweepIndex(',
   'async function handleRelease(',
   'async function handleSave(',
   'const PENDING_SUFFIX',
@@ -82,7 +84,7 @@ const osMod = await import('node:os')
 const factory = new Function(
   'createHash', 'access', 'mkdir', 'readFile', 'stat', 'unlink', 'writeFile',
   'join', 'resolve', 'sep', 'basename', 'audit',
-  body + '\nreturn { handleSave, handleRelease, ATTACHMENT_DIR, saveIndex, handleReserve, handleFill, handlePendingState }',
+  body + '\nreturn { handleSave, handleRelease, ATTACHMENT_DIR, saveIndex, handleReserve, handleFill, handlePendingState, sweepIndex, maybeSweepIndex }',
 )
 const api = factory(
   (await import('node:crypto')).createHash,
@@ -290,6 +292,49 @@ await check('reserve 指纹命中但文件已被删 → 重新创建', async () 
   const r2 = await api.handleReserve(A, { name: 'gone.txt', hash: h })
   assert.equal(r2.deduped !== true, true, '文件没了就不能复用')
   assert.equal(r2.pending, true)
+})
+
+// ---------- P1-1：saveIndex 死条目清扫 ----------
+await check('sweepIndex 清掉指向已不存在文件的条目', async () => {
+  const h = createHash('sha256').update(Buffer.from('sweepme')).digest('hex')
+  const r = await api.handleSave(A, { name: 'sweepme.txt', data: b64('sweepme') })
+  // 确认索引里有这条
+  const keyBefore = [...api.saveIndex.values()].filter((v) => v === r.path).length
+  assert.equal(keyBefore, 1, '保存后索引应指向该路径')
+
+  // 模拟用户在资源管理器里手工删掉文件（不走 release，索引不会自动清）
+  await rm(r.path, { force: true })
+  assert.equal(api.saveIndex.size > 0, true, '手工删除后索引条目仍在（这是要清的对象）')
+
+  const removed = await api.sweepIndex()
+  assert.ok(removed >= 1, '应清掉至少 1 条，实际: ' + removed)
+  const stillThere = [...api.saveIndex.values()].filter((v) => v === r.path).length
+  assert.equal(stillThere, 0, '死条目应被清掉')
+})
+
+await check('sweepIndex 保留仍然存在的文件条目', async () => {
+  const h = createHash('sha256').update(Buffer.from('keepme')).digest('hex')
+  const r = await api.handleSave(A, { name: 'keepme.txt', data: b64('keepme') })
+  const before = api.saveIndex.size
+  await api.sweepIndex()
+  const after = api.saveIndex.size
+  assert.equal(after, before, '文件还在，条目不该被清')
+  const stillIndexed = [...api.saveIndex.values()].includes(r.path)
+  assert.equal(stillIndexed, true)
+})
+
+await check('maybeSweepIndex 按间隔节流，不每次都扫', async () => {
+  // 重置节流状态，确保第一次一定执行
+  api.maybeSweepIndex.lastAt = 0
+  const first = await api.maybeSweepIndex()
+  assert.equal(typeof first, 'number', '第一次应执行并返回数字')
+  const lastAfterFirst = api.maybeSweepIndex.lastAt
+  assert.ok(lastAfterFirst > 0, '执行后应记录时间戳')
+
+  // 紧接着再调一次：间隔没到，应直接返回 0 且不更新时间戳
+  const second = await api.maybeSweepIndex()
+  assert.equal(second, 0, '间隔未到应跳过')
+  assert.equal(api.maybeSweepIndex.lastAt, lastAfterFirst, '跳过时不该更新时间戳')
 })
 
 for (const dir of roots) await rm(dir, { recursive: true, force: true })
