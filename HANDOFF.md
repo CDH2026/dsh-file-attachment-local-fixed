@@ -111,7 +111,7 @@ DSH 是一个 Electron 桌面 AI 助手。它本身支持拖文件进来，但�
 |---|---|
 | 版本 | 0.29.5 |
 | 已安装版本 | 0.29.5（与仓库 hash 一致） |
-| 测试套件 | 17 套（原 18 套合并碎片后 + 新增 test-vision-gate），全绿；关键套件做过变异对照，均能精确转红 |
+| 测试套件 | 18 套（原 18 套合并碎片后 + 新增 test-vision-gate / test-trust-fence），全绿；关键套件做过变异对照，均能精确转红 |
 | 一键门禁 | `npm run gate` = 构建 + 全量测试，退出码可信（CI 跑同一条） |
 | `lib/client.js` | 5314 行 / 270 KB |
 | `lib/index.js` | 1437 行 / 71 KB |
@@ -536,7 +536,7 @@ cd ~/.dsh/plugins/dsh-file-attachment-local-fixed
 # 改完 src/ 任意模块后重建（必须）
 npm run build          # 等价 node tools/build-client.mjs
 
-# 17 套回归测试（全部应通过）
+# 18 套回归测试（全部应通过）
 npm test
 
 # 门禁：build + test，退出码可信（CI 跑的就是这条）
@@ -577,6 +577,7 @@ Get-ChildItem tools/test-*.mjs | ForEach-Object { node $_.FullName }
 | `test-reference-boundary` | 引用边界/目录探测/下标错位 |
 | `test-audit-pipeline` | 日志链路端到端：宿主 `audit` 落盘 / 开关矩阵 / 关闭时空操作且失败不抛 / 客户端攒批去重与上限 / 上报归一 / 埋点契约，36 项 |
 | `test-vision-gate` | 能力门控三态判定 / deny 集合 / 路由优先级（sel > header > options）/ disposer 幂等 / 过期结果丢弃 / `dispose` 释放 / 三条降级路径，24 项 |
+| `test-trust-fence` | 路由信任围栏：loopback 主机三种写法 / 非 loopback 拒绝（含 DNS rebinding）/ Origin 同源判定 / **无 Origin 放行** / 解析失败与健壮性，17 项 |
 
 **公共加载器 `tools/harness-client.mjs`**：`lib/client.js` 是拼接产物、无法 import，
 旧做法是每个测试各自复制一份「React 桩 + ModuleLoader 桩 + 全局参数 + 探针」，
@@ -589,19 +590,25 @@ Get-ChildItem tools/test-*.mjs | ForEach-Object { node $_.FullName }
 这一节回答"哪些审查结论有测试兜着、哪些没有"。**没有的一律照实写"未覆盖"，
 不许用测试名冒充覆盖，也不许拿未验证的假设反过来推翻已验证的设计。**
 
-- **P0-1 路由缺 connection 信任围栏** —— 未覆盖。**2026-12-11 已取证并重新定级**：
-  从 asar 源码确认 `dsh-host-webserver` **不做任何鉴权**，只有路由表 + `host` 配置校验
-  （强制必须是具体地址、拒绝通配，因此只绑 loopback）。**结论：围栏必须插件自己做。**
-  因只绑 loopback，降级为**加固项**而非高危缺口。具体可修点（均已核实）：
-  - `readJsonBody()` **不校验 Content-Type**（`lib/index.js:196`）
-  - 全库**无 Origin / Host 校验**
-  - `sessionId` 传空会回退到 `sandboxPolicy.workspaceRoot`（`lib/index.js:170`），
-    即跨站 POST 在不知路径时无法直接利用，但知道路径即可触发 `/release` 真删除
-  按纪律不拿假设当断言；修复时再补测试。
-- **P0-2 `/release` 未做 realpath 归一** —— 未覆盖。可测（junction/symlink 逃逸），
-  但修复要动本体，本轮明确"不改插件本体"，留到下一轮连同修复一起补测试。
-- **P1-1 缓存无界 / P1-2 会话状态 Map 只增不销毁 / P1-3 无全局并发上限** —— 未覆盖。
-  这三项都需要长时间/大样本才能观测，属"改完才有意义断言"的类型。
+- **P0-1 路由缺信任围栏** —— **已修复并覆盖**（`test-trust-fence`，17 项）。
+  2026-12-11 从 asar 源码取证：`dsh-host-webserver` **不做任何鉴权**，只有路由表 +
+  `host` 配置校验（强制具体地址、拒绝通配，因此只绑 loopback）。
+  **结论：围栏必须插件自己做。** 因只绑 loopback，定级为**加固项**而非高危缺口。
+  实现（用户选定「宽松」策略）：
+  - `checkTrust(req)` 在 handler 首行执行，**早于** body 解析与路径解析
+  - Host 必须是 loopback 字面量（`127.0.0.1` / `localhost` / `[::1]`）→ 防 DNS rebinding
+  - 若带 Origin，必须与 Host 同源（含端口）；跨站一律 403
+  - **无 Origin 的请求放行** —— curl / 测试 / 桌面客户端不是跨站场景，拦了只会增加调试难度
+  - 未做 Content-Type 校验（宽松策略的取舍，见 ADR-0008）
+- **P0-2 `/release` 删除边界** —— **已修复并覆盖**（`test-host-dedupe` 4 项）。
+  词法前缀校验之外增加双端 `realpath` 比对；符号链接/junction 指向目录外则拒删。
+  用真实 junction 复现逃逸，无权限环境自动 SKIP。
+- **P1-1 缓存无界** —— **部分修复**。`saveIndex` 死条目已加按需清扫（`sweepIndex` +
+  `maybeSweepIndex`，5 分钟节流，3 项测试）。核实后确认 `themeBodyCache`（受 catalog
+  白名单约束，最多 3 个主题）与 `reserveChains`（按日期目录作键）**不是泄漏**，不改。
+- **P1-2 会话状态 Map 只增不销毁 / P1-3 无全局并发上限** —— 未覆盖。
+  需要长时间/大样本才能观测，属"改完才有意义断言"的类型。
+  （P1-2 已核实 `agent/disposed` 会调 `gate.dispose`，但"所有会话结束路径都稳定触发"仍未核实。）
 - **P1 部分间接覆盖**：`saveIndex` 级联回收已由 `test-host-dedupe`
   （release 之后索引不再指向该路径）覆盖。
 - **P2-4 配置写无原子写（无 tmp+rename）** —— 部分覆盖。`test-config-normalize`
@@ -967,7 +974,7 @@ spawn(indexd, ['serve','--state',<私有目录>,'--root',<工作区>,'--memory-l
 1. **跑测试确认基线**
    ```sh
    cd ~/.dsh/plugins/dsh-file-attachment-local-fixed
-   npm run gate        # 应 17 套全绿
+   npm run gate        # 应 18 套全绿
    ```
 
 2. **确认仓库状态**

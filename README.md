@@ -9,7 +9,7 @@
 当前版本 **0.29.5**。测试与构建由 CI 门禁，本地一条命令复现：
 
 ```sh
-npm run gate     # build + 全部 17 套回归测试，失败即非 0 退出
+npm run gate     # build + 全部 18 套回归测试，失败即非 0 退出
 ```
 
 > [!NOTE]
@@ -90,7 +90,7 @@ lib/
   icon-adapters.js    图标适配器
 src/                  客户端源码（按职责拆分，构建期拼回 client.js）
 themes/               三套图标主题数据（catalog / material / vscode / seti）
-tools/                构建脚本与 17 套回归测试（tools/test-all.mjs 是总入口）
+tools/                构建脚本与 18 套回归测试（tools/test-all.mjs 是总入口）
 .github/workflows/    CI 门禁（跑 npm run gate）
 docs/
   README.md           文档总索引
