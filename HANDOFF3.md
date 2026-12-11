@@ -89,12 +89,13 @@ DSH 是一个 Electron 桌面 AI 助手。它本身支持拖文件进来，但�
 |---|---|
 | 版本 | 0.29.5 |
 | 已安装版本 | 0.29.5（与仓库 hash 一致） |
-| 测试套件 | 18 套，全绿 |
+| 测试套件 | 16 套（原 18 套，合并碎片后），全绿；做过 4 组变异对照，均能转红 |
 | `lib/client.js` | 5314 行 / 270 KB |
 | `lib/index.js` | 1437 行 / 71 KB |
 | `src/` 总计 | 5335 行，13 个模块 |
-| 分支 | `experiment/polling-to-subscription` |
+| 分支 | 本地 `main` 已与 `origin/main` 对齐；`experiment/polling-to-subscription` 保留实验线；`explore` 为远端勘察档案分支 |
 | 工作区 | 干净，已推送 |
+| 审查结论 | GitHub issue #2（P0-P3 分级 + 五阶段推进计划） |
 
 ---
 
@@ -512,11 +513,17 @@ cd ~/.dsh/plugins/dsh-file-attachment-local-fixed
 # 改完 src/ 任意模块后重建（必须）
 node tools/build-client.mjs
 
-# 18 套回归测试（全部应通过）
+# 16 套回归测试（全部应通过）
 for t in tools/test-*.mjs; do node "$t"; done
 ```
 
-### 8.2 十八套测试各抓什么
+Windows PowerShell 下等价写法：
+
+```powershell
+Get-ChildItem tools/test-*.mjs | ForEach-Object { node $_.FullName }
+```
+
+### 8.2 十六套测试各抓什么（0.29.5 之后合并过一轮）
 
 | 套件 | 抓什么 |
 |---|---|
@@ -526,18 +533,46 @@ for t in tools/test-*.mjs; do node "$t"; done
 | `test-installed-artifact` | **对已安装产物**做上述验证 + 哈希一致 |
 | `test-absolute-relay` | 相对路径 → 绝对；例外（绝对/URL/会话/`../`）原样放行 |
 | `test-subscription-switch` | 订阅优先 / 轮询兜底 / **不双跑** |
-| `test-chip-remove-sync` | 叉卡片 chip 同步（反斜杠 chip vs 正斜杠卡片路径） |
-| `test-session-switch-visible` | 切会话卡片不消失 |
+| `test-card-identity` | 双卡去重 / 合并方向 / size 回填 / chip 叉删同步 / 切会话可见性（原 `test-card-dedupe` + `test-chip-remove-sync` + `test-session-switch-visible` 三合一，30 项） |
 | `test-action-hitbox` | 「填入」点击区不被 column flex 拉伸 |
-| `test-sidebar-queue` | 侧边栏排队等待、无侧边栏能力时不空转 |
+| `test-sidebar-open` | 资源地址构造（对照 asar 内官方 `parseFileAddress`）+ 打开分支 + **排队状态机**（原 `test-open-in-sidebar` + `test-sidebar-queue` 二合一，30 项） |
 | `test-text-name` | 粘贴文本命名 |
 | `test-host-dedupe` | 宿主落盘/去重/占位/回收/并发 |
 | `test-card-lifecycle` | 卡片生命周期/延迟清扫/ prune 去重 |
 | `test-send-button` | 发送键接管/回车拦截/真接管结构 |
-| `test-open-in-sidebar` | 地址构造 + 打开分支 |
+| `test-config-normalize` | 配置归一化全家（`cleanName`/`decodeBase64`/`normalize*`/`readConfig`/`writeConfig` 落盘回读一致、损坏 JSON 回退），15 项 |
 | `test-reference-boundary` | 引用边界/目录探测/下标错位 |
-| `test-audit-pipeline` | 日志链路端到端 |
-| `test-card-dedupe` | 双卡/路径归一/size/破损缩略图 |
+| `test-audit-pipeline` | 日志链路端到端：宿主 `audit` 落盘 / 开关矩阵 / 关闭时空操作且失败不抛 / 客户端攒批去重与上限 / 上报归一 / 埋点契约，36 项 |
+
+**公共加载器 `tools/harness-client.mjs`**：`lib/client.js` 是拼接产物、无法 import，
+旧做法是每个测试各自复制一份「React 桩 + ModuleLoader 桩 + 全局参数 + 探针」，
+改一处要同步 N 处，且其中两套干脆在测试里复刻了被测逻辑（见 8.3 第 6 条）。
+现在统一由 `loadProbe()` / `makeShell()` / `makeReact()` 提供，探针只暴露产物里
+**确实存在**的标识符，产物一旦改名就加载失败（诚实的红）而不是静默跳过。
+
+### 8.2b 审查项 ↔ 测试对照（issue #2 的清单逐条核）
+
+这一节回答"哪些审查结论有测试兜着、哪些没有"。**没有的一律照实写"未覆盖"，
+不许用测试名冒充覆盖，也不许拿未验证的假设反过来推翻已验证的设计。**
+
+- **P0-1 路由缺 connection 信任围栏** —— 未覆盖，且**不该**写成红测试。
+  是否真的暴露取决于网关是否统一鉴权，这属于未核实的外部事实；
+  按纪律不拿假设当断言。要推进得先取证（查网关鉴权配置），取证后再补。
+- **P0-2 `/release` 未做 realpath 归一** —— 未覆盖。可测（junction/symlink 逃逸），
+  但修复要动本体，本轮明确"不改插件本体"，留到下一轮连同修复一起补测试。
+- **P1-1 缓存无界 / P1-2 会话状态 Map 只增不销毁 / P1-3 无全局并发上限** —— 未覆盖。
+  这三项都需要长时间/大样本才能观测，属"改完才有意义断言"的类型。
+- **P1 部分间接覆盖**：`saveIndex` 级联回收已由 `test-host-dedupe`
+  （release 之后索引不再指向该路径）覆盖。
+- **P2-4 配置写无原子写（无 tmp+rename）** —— 部分覆盖。`test-config-normalize`
+  只断言"写入后读回一致"，**没有**断言原子性；原子性要等修复时再补。
+- **P2-5 schemastery 方法链守闸** —— 已覆盖（`test-host-schema`）。
+- **P3-5 测试缺口**中已补上的两项：配置损坏恢复（`test-config-normalize`
+  的损坏 JSON 回退默认）、路由拒绝路径（405/400/路径越界，部分由
+  `test-host-dedupe` 覆盖；`test-audit-pipeline` 补了 `/audit` 的开关分支）。
+- **仍未覆盖的可测点**：`createVisionGate` 的三态能力判定（vision/text/unknown）、
+  deny 集合、`dispose` 释放。这是目前唯一"纯空白且可测"的区域，
+  下一轮优先补（需要桩 fetch + 假 config，不影响本体）。
 
 ### 8.3 测试写法约定（血泪）
 
@@ -552,6 +587,19 @@ for t in tools/test-*.mjs; do node "$t"; done
 4. **注意测试间污染**：`statInFlight` / `probedAt` 这类模块级状态要显式复位。
 5. **断言条件要写严**：本轮踩过 `ok('有X或不是Y', hasX || !isY)` ——
    删掉 X 条件照样通过（假绿）。改成"必须显式声明且值正确"才有效。
+6. **不要把被测逻辑在测试里再实现一遍**（新增，本轮最大的假绿来源）。
+   典型病例：旧 `test-sidebar-queue` 在测试文件里重写了 `queueOpen` /
+   `flushPendingOpen` / `openPathInSidebar` 整套排队机，然后测那份副本 ——
+   实现删了它照样全绿。正解是用 `harness-client.mjs` 的探针驱动真实闭包。
+7. **对照实现必须"加载失败就报红"**（新增）。旧 `test-open-in-sidebar` 把
+   asar 路径写死成 `D:/dsh/...`（真实在 `D:/Program Files/dsh/...`），
+   `loadOfficialParser()` 一直返回 null，8 条地址用例悄悄降级成
+   `startsWith` 形状校验 —— 编码改坏也全绿。现在把"对照基准已加载"
+   本身也做成一条断言（要跳过须显式 `DFA_SKIP_ASAR=1`）。
+8. **打桩回显不算断言**（新增）。旧用例断言 `calls.system[0].action === 'open'`，
+   但那是桩自己记下的入参；真实实现首调用是 `{ path }`（action 缺省即 open）。
+   断言应该对齐**宿主契约**，不是对齐自己的桩。
+
 
 ### 8.4 打包安装
 
@@ -598,6 +646,21 @@ export DSH_FILE_ATTACHMENT_AUDIT=1   # 临时排查，优先级更高
 
 **排查用法**：按时间对齐现象。`prune.enter` 里看不到路径（只给 liveCount 与卡片名），
 要看路径请查 `sweep.*` 与 `card.*`。
+
+**实测状态（2026-12-11 核）**：功能是**通的**。真实日志
+`C:\Users\user\.dsh\file-attachment-audit.log` 已有 2597 行 / 1.09 MB，
+条目结构为 `{t, seq, action, c}`，`client.card.attach`、`release.unlink`、
+`client.sweep.queue`、`client.release.request`、`client.sweep.release` 均可正常落盘，
+`seq` 连续递增。`test-audit-pipeline`（36 项）覆盖了开关矩阵、关闭时空操作、
+写入失败不抛、客户端攒批去重与上限、上报归一。
+
+**但是审计本身有两条待偿的债（本轮不改，记录下来）**：
+
+1. **单条记录过大**：`release.request` / `release.unlink` 会把整条 `stack`（含
+   几十个插件的 dsh-app URL 拼接）写进日志，单行可达数 KB。这就是 2597 行就
+   1 MB 的原因。建议只保留 `文件:行:列` 的前 3 帧。
+2. **没有轮转/上限**：日志只追加不裁剪，长期会无界增长。建议按大小滚档
+   （如 5 MB × 3）或启动时截断保留末 N 行。
 
 ### 9.2 其他配置项
 

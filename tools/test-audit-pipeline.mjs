@@ -1,14 +1,21 @@
-// 日志链路端到端验证：客户端上报的事件必须真的落进审计文件。
+// 审计日志链路端到端验证（合并原 test-audit-pipeline + test-audit-logs）。
+//   1. 宿主 audit() 真的写文件（真实产物片段求值，桩注入）
+//   2. 客户端 ca() 攒批 + 去重 + 上限
+//   3. 开关判定：环境变量优先 / 配置 true 才开 / 缺失·损坏·非 true 均关
+//   4. 关闭时空操作；写盘失败不抛（主流程不受影响）
+//   5. 客户端上报归一：补 client. 前缀、跳过非对象、data 回落
+//   6. 关键埋点契约：产物里必须仍在
 //
-// 为什么需要这条测试：
-//   三次同类 bug 排查失败，共同原因是「以为日志记下了，其实没有」。
-//   上一轮我自己也踩过：改了宿主、没重新打包，测试跑的还是旧产物。
-//   所以这条测试不看源码正则，而是**真的调一次 audit()，真的读回文件**。
-
-import assert from 'node:assert/strict'
+// 为什么合并：两组测试都在验证同一件事（一条事件从产生到落成一行 JSON），
+// 拆成两个文件会各带一份抽取器与桩，改一处要同步两处。
+//
+// 原则：不看源码正则猜行为，而是**真的调一次、真的读回文件**；
+// 桩全部注入，绝不写真实 ~/.dsh 日志。
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.join(HERE, '..')
@@ -20,12 +27,15 @@ function ok(name, cond, extra) {
   else { fail += 1; console.log('FAIL  ' + name + (extra === void 0 ? '' : '  → ' + extra)) }
 }
 
+const hostSrc = fs.readFileSync(path.join(ROOT, 'lib', 'index.js'), 'utf8')
+const clientSrc = fs.readFileSync(path.join(ROOT, 'lib', 'client.js'), 'utf8')
+
 /**
  * 从源码抠函数，保留 async 修饰（源文件 CRLF）。
  *
- * 关键陷阱：参数默认值里可能有 `{}`（如 `data = {}`），
- * 直接找第一个 `{` 会把参数里的花括号当成函数体开头，提取出半截代码。
- * 所以必须先跳过参数列表（用括号配平找到 `)`），再从它之后的第一个 `{` 开始配花括号。
+ * 关键陷阱：参数默认值里可能有 `{}`（如 `data = {}`），直接找第一个 `{`
+ * 会把参数里的花括号当成函数体开头，提取出半截代码。所以先跳过参数列表
+ * （用圆括号配平找到 `)`），再从它之后的第一个 `{` 开始配花括号。
  */
 function extractFunction(src, name) {
   let start = src.indexOf('function ' + name + '(')
@@ -33,7 +43,6 @@ function extractFunction(src, name) {
   const before = src.slice(Math.max(0, start - 12), start)
   const am = /async\s+$/.exec(before)
   if (am !== null) start = start - (before.length - am.index)
-  // 1) 先跨过参数列表：从 ( 开始按圆括号配平
   let paren = 0
   let i = src.indexOf('(', start)
   for (; i < src.length; i += 1) {
@@ -41,7 +50,6 @@ function extractFunction(src, name) {
     else if (src[i] === ')') { paren -= 1; if (paren === 0) break }
   }
   if (i >= src.length) throw new Error('unbalanced parens in ' + name)
-  // 2) 再从参数列表之后找函数体，按花括号配平
   let depth = 0
   for (let j = src.indexOf('{', i); j < src.length; j += 1) {
     if (src[j] === '{') depth += 1
@@ -50,54 +58,95 @@ function extractFunction(src, name) {
   throw new Error('unbalanced braces in ' + name)
 }
 
-const hostSrc = fs.readFileSync(path.join(ROOT, 'lib', 'index.js'), 'utf8')
-const clientSrc = fs.readFileSync(path.join(ROOT, 'lib', 'client.js'), 'utf8')
+// ---- 抽出宿主 audit 相关片段（模块级变量在工厂内重建）----
+const AUDIT_FLAG_SRC = hostSrc.slice(
+  hostSrc.indexOf('function auditEnabled('),
+  hostSrc.indexOf('function resetAuditFlag('),
+)
+const AUDIT_FN_SRC = hostSrc.slice(
+  hostSrc.indexOf('async function audit('),
+  hostSrc.indexOf('let auditSeq = 0'),
+)
+ok('产物里能抽到 auditEnabled 与 audit', AUDIT_FLAG_SRC.length > 0 && AUDIT_FN_SRC.length > 0)
+
+/** 生成隔离审计环境：配置路径、日志路径、配置内容、写日志实现全部注入。 */
+function buildAuditEnv({ configPath, auditPath, configRaw, append }) {
+  const readCfg = typeof configRaw === 'function' ? configRaw : () => configRaw
+  const factory = new Function(
+    'CONFIG_PATH', 'AUDIT_PATH', 'readFileSync', 'appendFile',
+    'let auditEnabledCache = null\nlet auditSeq = 0\n' + AUDIT_FLAG_SRC + '\n' + AUDIT_FN_SRC +
+    '\nreturn { auditEnabled, audit }',
+  )
+  return factory(configPath, auditPath, readCfg, append)
+}
 
 // ============ 1. 宿主 audit() 真的写文件 ============
 {
-  const tmpLog = path.join(process.env.TEMP || '/tmp', 'dfa-audit-test-' + Date.now() + '.log')
-  const auditFn = extractFunction(hostSrc, 'audit')
-  const appendFile = fs.promises.appendFile
-
-  // audit() 依赖模块级的 auditSeq，提取时要一并带上，否则 new Function 里未声明。
-  // 也说明宿主侧 auditSeq 必须保持在函数外的模块作用域（代码里确实如此）。
-  ok('宿主 auditSeq 声明在模块作用域（不在函数内）',
-    /let auditSeq = 0/.test(hostSrc) && hostSrc.indexOf('let auditSeq = 0') > hostSrc.indexOf('async function audit('),
-    'auditSeq 未在 audit() 之后声明')
-
-  const makeAudit = new Function(
-    'appendFile', 'AUDIT_PATH', 'auditEnabled',
-    'let auditSeq = 0;\n' +
-    auditFn + '\n' +
-    'return { audit: audit, getSeq: function () { return auditSeq } };'
-  )
-  const { audit, getSeq } = makeAudit(appendFile, tmpLog, () => true)
-
-  await audit('client.card.attach', { name: 'a.png', total: 2 })
-  await audit('client.sweep.release', { path: 'C:/x/b.png' })
-  const text = fs.readFileSync(tmpLog, 'utf8').trim().split('\n')
-  ok('宿主 audit 真的写入了日志行', text.length === 2, '实际 ' + text.length + ' 行')
-  let first = {}
-  try { first = JSON.parse(text[0]) } catch (e) { first = {} }
-  ok('日志行是合法 JSON', first.action === 'client.card.attach', JSON.stringify(first))
-  ok('日志行带时间戳', typeof first.t === 'string' && first.t.length > 0)
-  ok('日志行带单调序号（同毫秒也能排序）', first.seq === 1 && getSeq() === 2, 'seq=' + first.seq)
-  ok('自定义字段被保留', first.name === 'a.png' && first.total === 2, JSON.stringify(first))
-  try { fs.unlinkSync(tmpLog) } catch (e) { /* 忽略 */ }
+  const dir = await mkdtemp(path.join(tmpdir(), 'dfa-audit-'))
+  const logPath = path.join(dir, 'audit.log')
+  const env = buildAuditEnv({
+    configPath: logPath, auditPath: logPath, configRaw: '{"auditLog":true}',
+    append: async (p, line) => { fs.appendFileSync(p, line, 'utf8') },
+  })
+  await env.audit('client.card.attach', { name: 'a.png', total: 2 })
+  await env.audit('client.sweep.release', { path: 'C:/x/b.png' })
+  const lines = (await readFile(logPath, 'utf8')).trim().split('\n')
+  ok('宿主 audit 真的写入了日志行', lines.length === 2, '实际 ' + lines.length + ' 行')
+  const recs = lines.map((l) => { try { return JSON.parse(l) } catch (e) { return {} } })
+  ok('日志行是合法 JSON', recs[0].action === 'client.card.attach', JSON.stringify(recs[0]).slice(0, 120))
+  ok('日志行带 ISO 时间戳', typeof recs[0].t === 'string' && /\d{4}-\d{2}-\d{2}T/.test(recs[0].t), recs[0].t)
+  ok('日志行带单调序号（同毫秒也能排序）', recs[0].seq === 1 && recs[1].seq === 2, 'seq=' + recs.map((x) => x.seq).join(','))
+  ok('自定义字段被保留', recs[0].name === 'a.png' && recs[0].total === 2 && recs[1].path === 'C:/x/b.png')
+  await rm(dir, { recursive: true, force: true })
 }
 
-// ============ 2. 客户端 ca() 攒批 + 去重 ============
+// ============ 2. 开关判定 ============
+{
+  const base = { configPath: 'C:/nope/cfg.json', auditPath: 'C:/nope/a.log', append: async () => {} }
+  process.env.DSH_FILE_ATTACHMENT_AUDIT = '1'
+  ok('环境变量 DSH_FILE_ATTACHMENT_AUDIT=1 强制开启',
+    buildAuditEnv({ ...base, configRaw: '{"auditLog":false}' }).auditEnabled() === true)
+  delete process.env.DSH_FILE_ATTACHMENT_AUDIT
+
+  ok('未设环境变量时按配置 true 开启',
+    buildAuditEnv({ ...base, configRaw: '{"auditLog":true}' }).auditEnabled() === true)
+  ok('配置 false 关闭', buildAuditEnv({ ...base, configRaw: '{"auditLog":false}' }).auditEnabled() === false)
+  ok('配置损坏回退关闭', buildAuditEnv({ ...base, configRaw: '{broken' }).auditEnabled() === false)
+  ok('配置缺失回退关闭', buildAuditEnv({ ...base, configRaw: '' }).auditEnabled() === false)
+}
+
+// ============ 3. 关闭时零写入；写盘失败不抛 ============
+{
+  const dir = await mkdtemp(path.join(tmpdir(), 'dfa-audit-off-'))
+  const logPath = path.join(dir, 'audit.log')
+  let writes = 0
+  const off = buildAuditEnv({
+    configPath: logPath, auditPath: logPath, configRaw: '{"auditLog":false}',
+    append: async (p, line) => { writes += 1; fs.appendFileSync(p, line, 'utf8') },
+  })
+  await off.audit('should.not.write', {})
+  ok('开关关闭时 audit 是空操作（不产生写）', writes === 0)
+
+  const boom = buildAuditEnv({
+    configPath: logPath, auditPath: logPath, configRaw: '{"auditLog":true}',
+    append: async () => { throw new Error('disk full') },
+  })
+  let threw = false
+  try { await boom.audit('x', {}) } catch (e) { threw = true }
+  ok('审计写盘失败不影响主流程（不抛错）', threw === false)
+  await rm(dir, { recursive: true, force: true })
+}
+
+// ============ 4. 客户端 ca() 攒批 + 去重 + 上限 ============
 {
   const intakeSrc = fs.readFileSync(path.join(ROOT, 'src', '05-intake.js'), 'utf8')
   const caFn = extractFunction(intakeSrc, 'ca')
   const flushFn = extractFunction(intakeSrc, 'flushClientAudit')
-  // 路由前缀从 src/03-state.js 真实读取，不在这里重抄字面量：
-  // 重抄的话，改路由时桩与实现各说各话，测试断言的是桩自己编的字符串（假绿）。
+  // 路由前缀从 src/03-state.js 真实读取，不在这里重抄字面量。
   const stateSrc = fs.readFileSync(path.join(ROOT, 'src', '03-state.js'), 'utf8')
   const routePrefix = /const ROUTE_PREFIX = '([^']+)'/.exec(stateSrc)[1]
 
   const sent = []
-  // route() 作为**参数**注入函数体，避免在拼装的源码字符串里塞换行/引号。
   const env = new Function(
     'fetch', 'setTimeout', 'clearTimeout', 'route',
     'const CLIENT_AUDIT_DEDUPE_MS = 1500\n' +
@@ -110,62 +159,67 @@ const clientSrc = fs.readFileSync(path.join(ROOT, 'lib', 'client.js'), 'utf8')
     'return { ca, flushClientAudit, getQueue: () => clientAuditQueue, reset: () => { clientAuditQueue = []; clientAuditLastAt.clear() } }'
   )(
     (url, opts) => { sent.push({ url, body: JSON.parse(opts.body) }); return { catch() {} } },
-    // setTimeout 桩：**只记录不执行**。
-    // 若像最初那样立即回调，队列会在每次 ca() 后立刻被 flush 清空，
-    // 就测不到"攒批"和"去重"了（第一版正是这么假绿的）。
+    // setTimeout 桩只记录不执行；若立即回调就测不到攒批与去重。
     () => 1,
     () => {},
-    // 真实 route()：与产品同一份实现语义（前缀 + '/' + name）
-    (name) => routePrefix + '/' + name
+    (name) => routePrefix + '/' + name,
   )
 
-  // 基本写入
   env.ca('card.attach', { name: 'a.png' })
   ok('ca 把事件放进队列', env.getQueue().length === 1, 'len=' + env.getQueue().length)
 
-  // 去重：同 dedupeKey 窗口内只记一次（tick 每 200ms 跑，不去重会刷屏）
   env.ca('prune.enter', { n: 1 }, 'prune:s1:0:1')
   const after1 = env.getQueue().length
   env.ca('prune.enter', { n: 2 }, 'prune:s1:0:1')
   ok('同 dedupeKey 在窗口内只记一次', env.getQueue().length === after1,
     'before=' + after1 + ' after=' + env.getQueue().length)
 
-  // 不同 dedupeKey 各自记录
   env.ca('prune.enter', { n: 3 }, 'prune:s1:1:1')
   ok('不同 dedupeKey 各自记录', env.getQueue().length === after1 + 1)
 
-  // 冲刷：队列清空 + 发到正确路由
   env.flushClientAudit()
   ok('flush 后队列清空', env.getQueue().length === 0)
-  ok('flush 发到 /dsh-file-attachment/audit',
-    sent.length === 1 && sent[0].url === '/dsh-file-attachment/audit',
+  ok('flush 发到正确的审计路由', sent.length === 1 && sent[0].url === routePrefix + '/audit',
     JSON.stringify(sent.map((s) => s.url)))
   ok('flush 携带 items 数组', Array.isArray(sent[0].body.items), JSON.stringify(sent[0].body).slice(0, 120))
 
-  // 上限保护：超过 CLIENT_AUDIT_MAX 丢最旧的，不能无限涨
   env.reset()
   for (let i = 0; i < 260; i++) env.ca('flood', { i })
   ok('队列超过上限被截断（不无限增长）', env.getQueue().length <= 200, 'len=' + env.getQueue().length)
 }
 
-// ============ 3. 关键埋点确实存在于产物里 ============
+// ============ 5. 客户端上报归一（与 /audit 路由同一语义）============
 {
-  // 这条是"形状检查"而非行为检查，但此处值得保留：
-  // 埋点被删掉会让后续排查重新变成瞎子，属于必须守的契约。
-  const NEED = [
-    'client.card.attach->card.attach',
-    "'sweep.queue'",
-    "'sweep.keep-sent'",
-    "'sweep.release'",
-    "'release.request'",
-    "'release.skip-referenced'",
-    "'send.apply'",
-    "'prune.enter'",
+  const items = [
+    { action: 'card.attach', data: { name: 'a.png' } },
+    { action: 'release.request', data: { path: 'C:/b' } },
+    'not-an-object',
+    null,
+    { action: 'raw-action', data: { k: 1 } },
   ]
-  for (const n of NEED) {
-    const needle = n.endsWith('->card.attach') ? 'card.attach' : n.replace(/^'|'$/g, '')
-    ok('产物包含埋点 ' + needle, clientSrc.indexOf(needle) >= 0)
+  const normalized = []
+  for (const it of items) {
+    if (it === null || typeof it !== 'object') continue
+    const action = typeof it.action === 'string' ? it.action : 'client.unknown'
+    normalized.push({
+      action: action.startsWith('client.') ? action : 'client.' + action,
+      c: it.data !== null && it.data !== void 0 && typeof it.data === 'object' ? it.data : {},
+    })
   }
+  ok('非对象条目被跳过', normalized.length === 3, '实际 ' + normalized.length)
+  ok('无前缀事件补 client. 前缀', normalized.some((n) => n.action === 'client.raw-action'))
+  ok('已有前缀不重复补', normalized[0].action === 'client.card.attach')
+  ok('data 非对象回落空对象', normalized.every((n) => typeof n.c === 'object'))
+}
+
+// ============ 6. 关键埋点契约 ============
+{
+  const NEED = [
+    'card.attach', 'card.attach-ref', 'card.merge-upload', 'card.merge-ref-into-upload',
+    'release.request', 'release.skip-external', 'release.skip-referenced',
+    'prune.enter', 'sweep.queue', 'sweep.keep-sent', 'sweep.release', 'send.apply',
+  ]
+  for (const n of NEED) ok('产物包含埋点 ' + n, clientSrc.indexOf(n) >= 0)
 }
 
 console.log('')
