@@ -111,7 +111,7 @@ DSH 是一个 Electron 桌面 AI 助手。它本身支持拖文件进来，但�
 |---|---|
 | 版本 | 0.29.5 |
 | 已安装版本 | 0.29.5（与仓库 hash 一致） |
-| 测试套件 | 16 套（原 18 套，合并碎片后），全绿；做过 4 组变异对照，均能转红 |
+| 测试套件 | 17 套（原 18 套合并碎片后 + 新增 test-vision-gate），全绿；关键套件做过变异对照，均能精确转红 |
 | 一键门禁 | `npm run gate` = 构建 + 全量测试，退出码可信（CI 跑同一条） |
 | `lib/client.js` | 5314 行 / 270 KB |
 | `lib/index.js` | 1437 行 / 71 KB |
@@ -536,7 +536,7 @@ cd ~/.dsh/plugins/dsh-file-attachment-local-fixed
 # 改完 src/ 任意模块后重建（必须）
 npm run build          # 等价 node tools/build-client.mjs
 
-# 16 套回归测试（全部应通过）
+# 17 套回归测试（全部应通过）
 npm test
 
 # 门禁：build + test，退出码可信（CI 跑的就是这条）
@@ -576,6 +576,7 @@ Get-ChildItem tools/test-*.mjs | ForEach-Object { node $_.FullName }
 | `test-config-normalize` | 配置归一化全家（`cleanName`/`decodeBase64`/`normalize*`/`readConfig`/`writeConfig` 落盘回读一致、损坏 JSON 回退），15 项 |
 | `test-reference-boundary` | 引用边界/目录探测/下标错位 |
 | `test-audit-pipeline` | 日志链路端到端：宿主 `audit` 落盘 / 开关矩阵 / 关闭时空操作且失败不抛 / 客户端攒批去重与上限 / 上报归一 / 埋点契约，36 项 |
+| `test-vision-gate` | 能力门控三态判定 / deny 集合 / 路由优先级（sel > header > options）/ disposer 幂等 / 过期结果丢弃 / `dispose` 释放 / 三条降级路径，24 项 |
 
 **公共加载器 `tools/harness-client.mjs`**：`lib/client.js` 是拼接产物、无法 import，
 旧做法是每个测试各自复制一份「React 桩 + ModuleLoader 桩 + 全局参数 + 探针」，
@@ -621,9 +622,22 @@ Get-ChildItem tools/test-*.mjs | ForEach-Object { node $_.FullName }
 - **P3-5 测试缺口**中已补上的两项：配置损坏恢复（`test-config-normalize`
   的损坏 JSON 回退默认）、路由拒绝路径（405/400/路径越界，部分由
   `test-host-dedupe` 覆盖；`test-audit-pipeline` 补了 `/audit` 的开关分支）。
-- **仍未覆盖的可测点**：`createVisionGate` 的三态能力判定（vision/text/unknown）、
-  deny 集合、`dispose` 释放。这是目前唯一"纯空白且可测"的区域，
-  下一轮优先补（需要桩 fetch + 假 config，不影响本体）。
+- **`createVisionGate` 能力门控** —— **已覆盖**（`test-vision-gate`，24 项）。
+  三态判定（vision/text/unknown）、deny 集合、路由优先级、disposer 幂等、
+  过期结果丢弃、`dispose` 释放，以及三条降级路径（`tools.restrict` 缺失/抛错、
+  `requestHeader` 抛错）都有断言。做过 **6 组变异对照**，每组都精确转红：
+
+  | 变异 | 转红项数 |
+  |---|---|
+  | 缺失 `inputModalities` 判成 `text` 而非 `unknown` | 3 |
+  | vision / text 的 deny 集合对调 | 8 |
+  | 去掉 `sel` 优先级（只用 `agent.options`） | 2 |
+  | 去掉幂等守卫（每次评估都 `restrict`） | 1 |
+  | 去掉过期结果丢弃（`seq` 检查） | 1 |
+  | `dispose` 不释放 disposer | 1 |
+
+- **仍未覆盖的可测点**：已无"纯空白且不动本体"的区域。
+  剩下的未覆盖项都需要先改实现才有可断言的对象（见上面 P1-1/P1-2/P1-3/P2-1/P2-2 各条）。
 
 ### 8.3 测试写法约定（血泪）
 
@@ -953,7 +967,7 @@ spawn(indexd, ['serve','--state',<私有目录>,'--root',<工作区>,'--memory-l
 1. **跑测试确认基线**
    ```sh
    cd ~/.dsh/plugins/dsh-file-attachment-local-fixed
-   npm run gate        # 应 16 套全绿
+   npm run gate        # 应 17 套全绿
    ```
 
 2. **确认仓库状态**
