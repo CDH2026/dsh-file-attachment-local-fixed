@@ -1,0 +1,8 @@
+node_modules/
+*.log
+.DS_Store
+.plugin-market/
+.locator-state/
+_usn-probe.txt
+*.tgz
+.tmp/
