@@ -3,6 +3,7 @@
 // 整个宿主插件 import 失败、路由全 404、界面表现为插件消失 + 官方遮罩回来。
 import fs from 'node:fs'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 
 let pass = 0
 function ok(label, cond, detail) {
@@ -11,12 +12,46 @@ function ok(label, cond, detail) {
 }
 
 const INSTALLED = 'C:/Users/user/.dsh/profiles/desktop/node_modules/dsh-file-attachment-local-fixed'
+const REPO = 'C:/Users/user/.dsh/plugins/dsh-file-attachment-local-fixed'
+
+/** 文件的 md5，用于判断"已装产物是否真的等于仓库产物"。 */
+function md5(file) {
+  return createHash('md5').update(fs.readFileSync(file)).digest('hex')
+}
 
 // 1) 版本
 const pj = JSON.parse(fs.readFileSync(path.join(INSTALLED, 'package.json'), 'utf8'))
 // 不绑死具体版本：只要求与仓库 package.json 一致（避免每次升级都要改测试）
 const repoVersion = JSON.parse(fs.readFileSync('C:/Users/user/.dsh/plugins/dsh-file-attachment-local-fixed/package.json', 'utf8')).version
 ok('已安装版本与仓库一致', pj.version === repoVersion, 'installed=' + pj.version + ' repo=' + repoVersion)
+
+// 1b) 产物内容必须逐字节一致。
+//
+// **这条是补的，因为此前只比版本号。** 版本号相同不代表代码相同 ——
+// 改了 lib/ 却忘了 pack+install 时，版本号不会变，测试照样全绿，
+// 而运行中的插件还是旧代码。这正是本轮踩到的坑：P0-1/P0-2 已修进仓库，
+// 但已安装产物仍是旧的，而测试绿着。
+//
+// 比对的是随包发布的三个产物（package.json 的 files 字段）：
+//   lib/index.js、lib/client.js、cordis.patch.yml
+for (const rel of ['lib/index.js', 'lib/client.js', 'cordis.patch.yml']) {
+  const repoFile = path.join(REPO, rel)
+  const installedFile = path.join(INSTALLED, rel)
+  let repoHash
+  let installedHash
+  try {
+    repoHash = md5(repoFile)
+    installedHash = md5(installedFile)
+  } catch (err) {
+    ok('产物 ' + rel + ' 可比对', false, '读不到文件：' + (err && err.message))
+    continue
+  }
+  ok(
+    '产物 ' + rel + ' 与仓库逐字节一致',
+    repoHash === installedHash,
+    'repo=' + repoHash + ' installed=' + installedHash + '（改了 lib/ 却没重新 pack+install？）',
+  )
+}
 
 // 2) 宿主产物里不得有 zod 特有链式方法（剥注释后检查）
 const hostSrc = fs.readFileSync(path.join(INSTALLED, 'lib', 'index.js'), 'utf8')
